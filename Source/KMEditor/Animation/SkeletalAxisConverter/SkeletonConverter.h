@@ -141,4 +141,11 @@ public:
     static void TestBoneRotation(
         const TArray<FString>& Args
     );
+    
+    static TConstArrayView<FName> GetPreserveBones();
+
+    static bool AppendPreservedBones(
+        const USkeleton* SourceSkeleton,
+        TArray<FSkeletonConverterBone>& InOutBones
+    );
 };

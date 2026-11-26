@@ -875,99 +875,135 @@ bool FAnimationConverter::BuildAnimationMapping(
     const USkeleton* TargetSkeleton,
     FAnimationConverterMapping& OutMapping)
 {
-    if (!IsValid(TargetSkeleton) ||
-        SourceData.ReferenceBones.IsEmpty())
-    {
+    OutMapping = FAnimationConverterMapping();
+
+    if (!IsValid(TargetSkeleton))
         return false;
-    }
 
-    FAnimationConverterMapping NewMapping;
-
-    // 1. Target Reference Pose 추출
+    // ---------------------------------------
+    // 1. Target Reference Skeleton 추출
+    // ---------------------------------------
 
     if (!FSkeletonConverter::GetBoneData(
         TargetSkeleton,
-        NewMapping.TargetReferenceBones))
+        OutMapping.TargetReferenceBones))
     {
         return false;
     }
 
-    // 2. Source Bone Index Map
+    // ---------------------------------------
+    // 2. Source Bone Name -> Index
+    // ---------------------------------------
 
-    TMap<FName, int32> SourceIndexMap;
+    TMap<FName, int32> SourceBoneIndices;
 
-    for (const FSkeletonConverterBone& Bone :
-         SourceData.ReferenceBones)
+    for (int32 Index = 0;
+         Index < SourceData.ReferenceBones.Num();
+         ++Index)
     {
-        SourceIndexMap.Add(
-            Bone.BoneName,
-            Bone.BoneIndex
+        SourceBoneIndices.Add(
+            SourceData.ReferenceBones[Index].BoneName,
+            Index
         );
     }
 
-    // 3. 기존 Skeleton Mapping 사용
-
-    const TConstArrayView<FSkeletonConverterMapping>
-        BoneMapping =
-            FSkeletonConverter::GetBoneMapping();
+    // ---------------------------------------
+    // 3. Target Name -> Source Name
+    // ---------------------------------------
 
     TMap<FName, FName> TargetToSourceName;
 
-    for (const FSkeletonConverterMapping& Entry :
-         BoneMapping)
+    for (const FSkeletonConverterMapping& Mapping :
+         FSkeletonConverter::GetBoneMapping())
     {
-        if (TargetToSourceName.Contains(
-            Entry.TargetBone))
-        {
-            return false;
-        }
-
         TargetToSourceName.Add(
-            Entry.TargetBone,
-            Entry.SourceBone
+            Mapping.TargetBone,
+            Mapping.SourceBone
         );
     }
 
-    if (NewMapping.TargetReferenceBones.Num() !=
-        BoneMapping.Num())
-    {
-        UE_LOG(LogAnimationConverter, Error,
-            TEXT("Target Bone Count Mismatch"));
+    // ---------------------------------------
+    // 4. Preserved Bone 목록
+    // ---------------------------------------
 
-        return false;
+    TSet<FName> PreserveBoneNames;
+
+    for (const FName& BoneName :
+         FSkeletonConverter::GetPreserveBones())
+    {
+        PreserveBoneNames.Add(BoneName);
     }
 
-    NewMapping.BoneMappings.SetNum(
-        NewMapping.TargetReferenceBones.Num()
+    int32 StandardBoneCount = 0;
+    int32 PreservedBoneCount = 0;
+
+    OutMapping.BoneMappings.Reserve(
+        OutMapping.TargetReferenceBones.Num()
     );
 
-    // 4. Target Bone 순서로 Mapping 구성
+    // ---------------------------------------
+    // 5. 전체 Target Bone 순회
+    // ---------------------------------------
 
-    for (const FSkeletonConverterBone& TargetBone :
-         NewMapping.TargetReferenceBones)
+    for (int32 TargetBoneIndex = 0;
+         TargetBoneIndex <
+             OutMapping.TargetReferenceBones.Num();
+         ++TargetBoneIndex)
     {
-        const FName* SourceBoneName =
-            TargetToSourceName.Find(
-                TargetBone.BoneName
-            );
+        const FSkeletonConverterBone& TargetBone =
+            OutMapping.TargetReferenceBones[
+                TargetBoneIndex
+            ];
 
-        if (!SourceBoneName)
+        FName SourceBoneName = NAME_None;
+
+        bool bPreservedBone = false;
+
+        // 표준 Bone Mapping
+
+        if (const FName* MappedSourceName =
+            TargetToSourceName.Find(
+                TargetBone.BoneName))
+        {
+            SourceBoneName = *MappedSourceName;
+
+            ++StandardBoneCount;
+        }
+        // 보존 Bone Mapping
+
+        else if (PreserveBoneNames.Contains(
+            TargetBone.BoneName))
+        {
+            SourceBoneName =
+                TargetBone.BoneName;
+
+            bPreservedBone = true;
+
+            ++PreservedBoneCount;
+        }
+        else
         {
             UE_LOG(LogAnimationConverter, Error,
-                TEXT("Target Mapping Not Found : %s"),
+                TEXT("Unknown Target Bone : %s"),
                 *TargetBone.BoneName.ToString());
 
             return false;
         }
 
+        // -----------------------------------
+        // 6. Source Bone 검색
+        // -----------------------------------
+
         const int32* SourceBoneIndex =
-            SourceIndexMap.Find(*SourceBoneName);
+            SourceBoneIndices.Find(
+                SourceBoneName
+            );
 
         if (!SourceBoneIndex)
         {
             UE_LOG(LogAnimationConverter, Error,
                 TEXT("Source Bone Not Found : %s"),
-                *SourceBoneName->ToString());
+                *SourceBoneName.ToString());
 
             return false;
         }
@@ -977,98 +1013,143 @@ bool FAnimationConverter::BuildAnimationMapping(
                 *SourceBoneIndex
             ];
 
-        const FQuat SourceRefRotation =
-            SourceBone.ComponentTransform.GetRotation();
+        // -----------------------------------
+        // 7. Reference Transform 검증
+        // -----------------------------------
 
-        const FQuat TargetRefRotation =
-            TargetBone.ComponentTransform.GetRotation();
+        const FTransform& SourceRefTransform =
+            SourceBone.ComponentTransform;
 
-        // 5. Reference Axis Offset
+        const FTransform& TargetRefTransform =
+            TargetBone.ComponentTransform;
 
-        FQuat AxisOffset =
-            SourceRefRotation.Inverse() *
-            TargetRefRotation;
+        if (!SourceRefTransform.GetLocation().Equals(
+                TargetRefTransform.GetLocation(),
+                0.001) ||
 
-        AxisOffset.Normalize();
-
-        if (AxisOffset.ContainsNaN())
-            return false;
-
-        // A와 C의 Reference 위치가 동일한지 확인
-        // 이 변환은 동일한 관절 위치를 전제로 함
-
-        const double PositionError =
-            FVector::Distance(
-                SourceBone.ComponentTransform
-                    .GetLocation(),
-
-                TargetBone.ComponentTransform
-                    .GetLocation()
-            );
-
-        if (PositionError > 0.001)
-        {
-            UE_LOG(LogAnimationConverter, Error,
-                TEXT("Reference Position Mismatch : %s"),
-                *TargetBone.BoneName.ToString());
-
-            return false;
-        }
-
-        if (!SourceBone.ComponentTransform.GetScale3D()
-            .Equals(
-                TargetBone.ComponentTransform.GetScale3D(),
+            !SourceRefTransform.GetScale3D().Equals(
+                TargetRefTransform.GetScale3D(),
                 0.0001))
         {
             UE_LOG(LogAnimationConverter, Error,
-                TEXT("Reference Scale Mismatch : %s"),
+                TEXT("Reference Transform Mismatch : %s"),
                 *TargetBone.BoneName.ToString());
 
             return false;
         }
 
-        FAnimationConverterBoneMapping& Entry =
-            NewMapping.BoneMappings[
-                TargetBone.BoneIndex
-            ];
+        // -----------------------------------
+        // 8. Animation Bone Mapping
+        // -----------------------------------
 
-        Entry.SourceBoneIndex =
-            SourceBone.BoneIndex;
+        FAnimationConverterBoneMapping Mapping;
 
-        Entry.TargetBoneIndex =
-            TargetBone.BoneIndex;
+        Mapping.SourceBoneIndex =
+            *SourceBoneIndex;
 
-        Entry.SourceBoneName =
-            SourceBone.BoneName;
+        Mapping.TargetBoneIndex =
+            TargetBoneIndex;
 
-        Entry.TargetBoneName =
+        Mapping.SourceBoneName =
+            SourceBoneName;
+
+        Mapping.TargetBoneName =
             TargetBone.BoneName;
 
-        Entry.AxisOffset = AxisOffset;
+        // -----------------------------------
+        // 9. Axis Offset 계산
+        // -----------------------------------
+
+        if (bPreservedBone)
+        {
+            // 보존 Bone은 원본 Component Axis 유지
+
+            Mapping.AxisOffset =
+                FQuat::Identity;
+
+            const double RotationError =
+                FMath::RadiansToDegrees(
+                    SourceRefTransform.GetRotation()
+                        .AngularDistance(
+                            TargetRefTransform.GetRotation()
+                        )
+                );
+
+            if (RotationError > 0.01)
+            {
+                UE_LOG(LogAnimationConverter, Error,
+                    TEXT("Preserved Bone Axis Mismatch : %s"),
+                    *SourceBoneName.ToString());
+
+                return false;
+            }
+        }
+        else
+        {
+            // 기존 표준 Bone Axis 변환
+
+            Mapping.AxisOffset =
+                SourceRefTransform.GetRotation().Inverse() *
+                TargetRefTransform.GetRotation();
+
+            Mapping.AxisOffset.Normalize();
+        }
+
+        OutMapping.BoneMappings.Add(Mapping);
 
         const double OffsetAngle =
             FMath::RadiansToDegrees(
                 FQuat::Identity.AngularDistance(
-                    AxisOffset
+                    Mapping.AxisOffset
                 )
             );
 
         UE_LOG(LogAnimationConverter, Log,
-            TEXT("[Mapping] %s -> %s / Offset=%.4f"),
-            *Entry.SourceBoneName.ToString(),
-            *Entry.TargetBoneName.ToString(),
+            TEXT("[%s] %s -> %s / Offset=%.4f"),
+            bPreservedBone
+                ? TEXT("Preserved")
+                : TEXT("Mapping"),
+            *Mapping.SourceBoneName.ToString(),
+            *Mapping.TargetBoneName.ToString(),
             OffsetAngle);
     }
 
-    OutMapping = MoveTemp(NewMapping);
+    // ---------------------------------------
+    // 10. Mapping 검증
+    // ---------------------------------------
+
+    if (StandardBoneCount !=
+        FSkeletonConverter::GetBoneMapping().Num())
+    {
+        UE_LOG(LogAnimationConverter, Error,
+            TEXT("Standard Bone Mapping Count Mismatch"));
+
+        return false;
+    }
+
+    if (OutMapping.BoneMappings.Num() !=
+        OutMapping.TargetReferenceBones.Num())
+    {
+        return false;
+    }
 
     UE_LOG(LogAnimationConverter, Log,
-        TEXT("Build Animation Mapping Success : %d Bones"),
+        TEXT("Build Animation Mapping Success"));
+
+    UE_LOG(LogAnimationConverter, Log,
+        TEXT("Standard Bones : %d"),
+        StandardBoneCount);
+
+    UE_LOG(LogAnimationConverter, Log,
+        TEXT("Preserved Bones : %d"),
+        PreservedBoneCount);
+
+    UE_LOG(LogAnimationConverter, Log,
+        TEXT("Total Mapped Bones : %d"),
         OutMapping.BoneMappings.Num());
 
     return true;
 }
-
 
 bool FAnimationConverter::ConvertAnimationPose(
     const TArray<FSkeletonConverterBone>& SourcePose,

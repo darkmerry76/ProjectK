@@ -156,9 +156,22 @@ static const FSkeletonConverterMapping GBoneMapping[] =
     { TEXT("ltoe"),          TEXT("ball_r")  },
 };
 
+static const FName GPreserveBones[] =
+{
+    TEXT("oil_keg"),
+    TEXT("rhoption"),
+    TEXT("rhoption1"),
+};
+
 TConstArrayView<FSkeletonConverterMapping> FSkeletonConverter::GetBoneMapping()
 {
     return MakeArrayView(GBoneMapping);
+}
+
+TConstArrayView<FName>
+FSkeletonConverter::GetPreserveBones()
+{
+    return MakeArrayView(GPreserveBones);
 }
 
 static_assert(UE_ARRAY_COUNT(GBoneMapping) == 52);
@@ -662,6 +675,256 @@ bool FSkeletonConverter::ConvertHierarchy(
     UE_LOG(LogSkeletonConverter, Log,
         TEXT("Hierarchy Conversion Success : %d Bones"),
         OutBones.Num());
+
+    return true;
+}
+
+bool FSkeletonConverter::AppendPreservedBones(
+    const USkeleton* SourceSkeleton,
+    TArray<FSkeletonConverterBone>& InOutBones)
+{
+    if (!IsValid(SourceSkeleton) ||
+        InOutBones.IsEmpty())
+    {
+        return false;
+    }
+
+    // ---------------------------------------
+    // 1. 원본 Skeleton 데이터 추출
+    // ---------------------------------------
+
+    TArray<FSkeletonConverterBone> SourceBones;
+
+    if (!GetBoneData(
+        SourceSkeleton,
+        SourceBones))
+    {
+        return false;
+    }
+
+    // ---------------------------------------
+    // 2. Source -> Target Bone Name Mapping
+    // ---------------------------------------
+
+    TMap<FName, FName> SourceToTargetName;
+
+    for (const FSkeletonConverterMapping& Mapping :
+         GetBoneMapping())
+    {
+        SourceToTargetName.Add(
+            Mapping.SourceBone,
+            Mapping.TargetBone
+        );
+    }
+
+    // ---------------------------------------
+    // 3. Target Bone Name -> Index
+    // ---------------------------------------
+
+    TMap<FName, int32> TargetBoneIndices;
+
+    for (int32 Index = 0;
+         Index < InOutBones.Num();
+         ++Index)
+    {
+        TargetBoneIndices.Add(
+            InOutBones[Index].BoneName,
+            Index
+        );
+    }
+
+    // ---------------------------------------
+    // 4. 보존 대상 Bone 목록
+    // ---------------------------------------
+
+    TSet<FName> PreserveBoneNames;
+
+    for (const FName& BoneName :
+         GetPreserveBones())
+    {
+        PreserveBoneNames.Add(BoneName);
+    }
+
+    const int32 OriginalBoneCount =
+        InOutBones.Num();
+
+    // ---------------------------------------
+    // 5. Source Bone 순서대로 추가
+    // ---------------------------------------
+
+    for (const FSkeletonConverterBone& SourceBone :
+         SourceBones)
+    {
+        if (!PreserveBoneNames.Contains(
+            SourceBone.BoneName))
+        {
+            continue;
+        }
+
+        // 기존 표준 Mapping Bone이면 제외
+
+        if (SourceToTargetName.Contains(
+            SourceBone.BoneName))
+        {
+            continue;
+        }
+
+        // Target Bone 이름 충돌 검사
+
+        if (TargetBoneIndices.Contains(
+            SourceBone.BoneName))
+        {
+            UE_LOG(LogSkeletonConverter, Error,
+                TEXT("Preserved Bone Name Conflict : %s"),
+                *SourceBone.BoneName.ToString());
+
+            return false;
+        }
+
+        // -----------------------------------
+        // 6. 가장 가까운 유지 Parent 검색
+        // -----------------------------------
+
+        int32 SourceParentIndex =
+            SourceBone.ParentIndex;
+
+        int32 TargetParentIndex =
+            INDEX_NONE;
+
+        while (SourceParentIndex != INDEX_NONE)
+        {
+            if (!SourceBones.IsValidIndex(
+                SourceParentIndex))
+            {
+                return false;
+            }
+
+            const FSkeletonConverterBone& SourceParent =
+                SourceBones[SourceParentIndex];
+
+            FName TargetParentName =
+                SourceParent.BoneName;
+
+            // 표준 Mapping Bone이면 이름 변환
+
+            if (const FName* MappedName =
+                SourceToTargetName.Find(
+                    SourceParent.BoneName))
+            {
+                TargetParentName = *MappedName;
+            }
+
+            // Target Skeleton에 존재하는지 확인
+
+            if (const int32* FoundIndex =
+                TargetBoneIndices.Find(
+                    TargetParentName))
+            {
+                TargetParentIndex = *FoundIndex;
+
+                break;
+            }
+
+            // 제거된 Bone이면 상위 Parent 검색
+
+            SourceParentIndex =
+                SourceParent.ParentIndex;
+        }
+
+        if (TargetParentIndex == INDEX_NONE)
+        {
+            UE_LOG(LogSkeletonConverter, Error,
+                TEXT("Preserved Bone Parent Not Found : %s"),
+                *SourceBone.BoneName.ToString());
+
+            return false;
+        }
+
+        // -----------------------------------
+        // 7. 신규 Bone 데이터 구성
+        // -----------------------------------
+
+        const FSkeletonConverterBone& TargetParent =
+            InOutBones[TargetParentIndex];
+
+        if (TargetParent.ComponentTransform
+            .GetScale3D().GetAbsMin() <= UE_SMALL_NUMBER)
+        {
+            return false;
+        }
+
+        FSkeletonConverterBone NewBone;
+
+        NewBone.BoneIndex =
+            InOutBones.Num();
+
+        NewBone.BoneName =
+            SourceBone.BoneName;
+
+        NewBone.ParentIndex =
+            TargetParentIndex;
+
+        NewBone.ParentName =
+            TargetParent.BoneName;
+
+        // 원본 Component Transform 그대로 유지
+        // Location / Rotation / Scale 모두 유지
+
+        NewBone.ComponentTransform =
+            SourceBone.ComponentTransform;
+
+        // 변경된 Parent 기준 Local Transform 계산
+
+        NewBone.LocalTransform =
+            NewBone.ComponentTransform
+                .GetRelativeTransform(
+                    TargetParent.ComponentTransform
+                );
+
+        NewBone.LocalTransform.NormalizeRotation();
+
+        if (NewBone.LocalTransform.ContainsNaN())
+        {
+            return false;
+        }
+
+        // -----------------------------------
+        // 8. 신규 Bone 등록
+        // -----------------------------------
+
+        TargetBoneIndices.Add(
+            NewBone.BoneName,
+            NewBone.BoneIndex
+        );
+
+        UE_LOG(LogSkeletonConverter, Log,
+            TEXT("[Preserved Bone] %s")
+            TEXT(" / Index=%d / Parent=%s"),
+            *NewBone.BoneName.ToString(),
+            NewBone.BoneIndex,
+            *NewBone.ParentName.ToString());
+
+        InOutBones.Add(MoveTemp(NewBone));
+    }
+
+    // ---------------------------------------
+    // 9. 결과 출력
+    // ---------------------------------------
+
+    UE_LOG(LogSkeletonConverter, Log,
+        TEXT("Append Preserved Bones Success"));
+
+    UE_LOG(LogSkeletonConverter, Log,
+        TEXT("Original Bones : %d"),
+        OriginalBoneCount);
+
+    UE_LOG(LogSkeletonConverter, Log,
+        TEXT("Preserved Bones : %d"),
+        InOutBones.Num() - OriginalBoneCount);
+
+    UE_LOG(LogSkeletonConverter, Log,
+        TEXT("Total Bones : %d"),
+        InOutBones.Num());
 
     return true;
 }
@@ -2557,6 +2820,16 @@ USkeleton* FSkeletonConverter::Convert(
     {
         UE_LOG(LogSkeletonConverter, Error,
             TEXT("Bone Twist Correction Failed"));
+
+        return nullptr;
+    }
+    
+    if (!AppendPreservedBones(
+    SkeletonA,
+    ConvertedBones))
+    {
+        UE_LOG(LogSkeletonConverter, Error,
+            TEXT("Append Preserved Bones Failed"));
 
         return nullptr;
     }

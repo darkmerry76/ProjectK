@@ -3,6 +3,7 @@
 #include "SkeletonConverter.h"
 #include "SkeletalMeshConverter.h"
 #include "AnimationConverter.h"
+#include "SkeletalMeshScaler.h"
 
 #include "Animation/Skeleton.h"
 #include "Animation/AnimSequence.h"
@@ -841,7 +842,9 @@ void FCharacterConverter::CommandListAnimations(
 bool FCharacterConverter::ConvertAll(
     USkeleton* SourceSkeleton,
     USkeleton* TargetSkeleton,
-    const FString& OutputFolder)
+    const FString& OutputFolder,
+    USkeletalMesh* TargetSkeletalMesh,
+    double ScaleFactor)
 {
     if (!IsInGameThread() ||
         !IsValid(SourceSkeleton) ||
@@ -1024,6 +1027,22 @@ bool FCharacterConverter::ConvertAll(
             OutputFolder,
             Result
         );
+    
+    
+    if (bAnimationSuccess &&
+        IsValid(TargetSkeletalMesh) &&
+        ScaleFactor != 1.0)
+    {
+        if (!FSkeletalMeshScaler::Scale(
+            TargetSkeletalMesh,
+            ScaleFactor))
+        {
+            UE_LOG(LogCharacterConverter, Error,
+                TEXT("Scale Target SkeletalMesh Failed"));
+
+            return false;
+        }
+    }
 
     // =======================================
     // Final Result
@@ -1091,29 +1110,27 @@ bool FCharacterConverter::ConvertAll(
 void FCharacterConverter::CommandConvertAll(
     const TArray<FString>& Args)
 {
-    if (Args.Num() != 3)
+    if (Args.Num() != 3 && Args.Num() != 5)
     {
-        UE_LOG(LogCharacterConverter, Warning,
+        UE_LOG(LogCharacterConverter, Error,
             TEXT("Usage: CharacterConverter.ConvertAll ")
-            TEXT("SourceSkeleton TargetSkeleton OutputFolder"));
+            TEXT("SourceSkeleton TargetSkeleton OutputFolder ")
+            TEXT("[TargetSkeletalMesh ScaleFactor]"));
 
         return;
     }
 
     USkeleton* SourceSkeleton =
-        LoadObject<USkeleton>(
-            nullptr,
-            *Args[0]
-        );
+        LoadObject<USkeleton>(nullptr, *Args[0]);
 
     USkeleton* TargetSkeleton =
-        LoadObject<USkeleton>(
-            nullptr,
-            *Args[1]
-        );
+        LoadObject<USkeleton>(nullptr, *Args[1]);
 
-    const FString& OutputFolder =
-        Args[2];
+    const FString& OutputFolder = Args[2];
+
+    USkeletalMesh* TargetSkeletalMesh = nullptr;
+
+    double ScaleFactor = 1.0;
 
     if (!IsValid(SourceSkeleton))
     {
@@ -1133,9 +1150,59 @@ void FCharacterConverter::CommandConvertAll(
         return;
     }
 
-    ConvertAll(
+    // Target SkeletalMesh 및 ScaleFactor
+
+    if (Args.Num() == 5)
+    {
+        TargetSkeletalMesh =
+            LoadObject<USkeletalMesh>(
+                nullptr,
+                *Args[3]
+            );
+
+        if (!IsValid(TargetSkeletalMesh))
+        {
+            UE_LOG(LogCharacterConverter, Error,
+                TEXT("Target SkeletalMesh Load Failed : %s"),
+                *Args[3]);
+
+            return;
+        }
+
+        if (!LexTryParseString(
+                ScaleFactor, *Args[4]) ||
+            !FMath::IsFinite(ScaleFactor) ||
+            ScaleFactor <= 0.0)
+        {
+            UE_LOG(LogCharacterConverter, Error,
+                TEXT("Invalid Scale Factor : %s"),
+                *Args[4]);
+
+            return;
+        }
+
+        if (TargetSkeletalMesh->GetSkeleton() !=
+            TargetSkeleton)
+        {
+            UE_LOG(LogCharacterConverter, Error,
+                TEXT("Target Mesh Skeleton Mismatch"));
+
+            return;
+        }
+    }
+
+    UE_LOG(LogCharacterConverter, Log,
+        TEXT("Scale Factor : %.6f"),
+        ScaleFactor);
+
+    if (!ConvertAll(
         SourceSkeleton,
         TargetSkeleton,
-        OutputFolder
-    );
+        OutputFolder,
+        TargetSkeletalMesh,
+        ScaleFactor))
+    {
+        UE_LOG(LogCharacterConverter, Error,
+            TEXT("Convert All Failed or Partial"));
+    }
 }

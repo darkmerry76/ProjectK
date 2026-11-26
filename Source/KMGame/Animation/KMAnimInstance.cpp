@@ -7,7 +7,6 @@
 #include "Component/KMPawnMoverComponent.h"
 #include "Component/KMSkeletalMeshComponent.h"
 #include "Core/KMGameplayTag.h"
-#include "DefaultMovementSet/LayeredMoves/AnimRootMotionLayeredMove.h"
 #include "GameActor/Pawn/Character/KMCharacter.h"
 #include "GameObject/KMCharacterInstance.h"
 #include "Util/KMUtil.h"
@@ -164,14 +163,11 @@ void UKMAnimInstance::SetStopOffsetTransform()
 
 void UKMAnimInstance::TickPairBlend(float deltaTime)
 {
-	PairBlendInfo.bIsEnableBlend = false;
-	
 	if (!FollowerMovementData.IsValid())
 	{
 		return;		
 	}
 
-	PairBlendInfo.bIsEnableBlend = true;
 	float blendAlpha = (FollowerMovementData.Duration < 0.0001f) ? 1.f : FMath::Min(1.f, FollowerMovementData.ElipsedTime / FollowerMovementData.Duration);
 
 	PairBlendInfo.OffsetTransform = FTransform::Identity;
@@ -334,18 +330,8 @@ void UKMAnimInstance::OnMoveBlendSpaceUpdate(const FAnimUpdateContext& context, 
 
 bool UKMAnimInstance::IsCustomWalking() const
 {
-	AKMCharacter* ownerCharacter = Cast<AKMCharacter>(TryGetPawnOwner());
-	if (!IsValid(ownerCharacter))
-	{
-		return false;
-	}
-	UKMPawnMoverComponent* pawnMoverComponent = ownerCharacter->GetMoverComponent();
-	if (!IsValid(pawnMoverComponent))
-	{
-		return false;
-	}
-
-	return pawnMoverComponent->IsOnGround(); 
+	//return characterMovement->MovementMode == EMovementMode::MOVE_Walking;
+	return true;
 }
 
 const FKMMultiSlotBlendInfo& UKMAnimInstance::GetSlotBlendInfo() const
@@ -416,58 +402,77 @@ void UKMAnimInstance::OnMontageInstanceStopped(FAnimMontageInstance& stoppedMont
 	}
 }
 
-bool UKMAnimInstance::Montage_PlayAnimRootMotion(UAnimMontage* montage, float playRate)
-{
-	UKMPawnMoverComponent* pawnMoverComponent = GetOwningActor()->FindComponentByClass<UKMPawnMoverComponent>();
-	if (!IsValid(pawnMoverComponent))
-	{
-		return false;
-	}
-	
-	pawnMoverComponent->CancelFeaturesWithTag(Mover_AnimRootMotion_Montage, true);
-	
-	if (!montage->HasRootMotion())
-	{
-		return false;
-	}
-	
-	TSharedPtr<FEMLayeredMove_AnimRootMotion> newAnimRootMotion = MakeShared<FEMLayeredMove_AnimRootMotion>();
-	newAnimRootMotion->Priority = 1;
-	newAnimRootMotion->MixMode = EMoveMixMode::OverrideAll;
-	newAnimRootMotion->MontageState.Montage = montage;
-	newAnimRootMotion->MontageState.PlayRate = playRate;
-	newAnimRootMotion->MontageState.CurrentPosition = 0.f;
-	newAnimRootMotion->MontageState.bEnableAutoBlendOut = montage->bEnableAutoBlendOut;
-	newAnimRootMotion->MontageState.BlendOutTimeSeconds = montage->BlendOut.GetBlendTime();
-	newAnimRootMotion->DurationMs = -1.f;
-
-	pawnMoverComponent->QueueLayeredMove(newAnimRootMotion);
-	
-	return true;
-}
-
-float UKMAnimInstance::Montage_PlayForRootMotion(UAnimMontage* montage, float playRate, EMontagePlayReturnType returnValueType, float timeToStartMontageAt, bool bStopAllMontages)
-{
-	if (!IsValid(montage))
-	{
-		return 0.f;
-	}
-	
-	Montage_PlayAnimRootMotion(montage, playRate);
-
-	return Montage_Play(montage, playRate, returnValueType, timeToStartMontageAt, bStopAllMontages);
-}
-
-float UKMAnimInstance::Montage_PlayWithBlendInForRootMotion(UAnimMontage* montage, const FAlphaBlendArgs& blendIn, float playRate, EMontagePlayReturnType returnValueType, float timeToStartMontageAt, bool bStopAllMontages)
+float UKMAnimInstance::Montage_PlayWithBlendInForRootMotion(
+	UAnimMontage* montage,
+	const FAlphaBlendArgs& blendIn,
+	float playRate,
+	EMontagePlayReturnType returnValueType,
+	float timeToStartMontageAt,
+	bool bStopAllMontages)
 {
 	if (!IsValid(montage))
 	{
 		return 0.f;
 	}
 
-	Montage_PlayAnimRootMotion(montage, playRate);
+	float result = Montage_PlayWithBlendIn(
+		montage,
+		blendIn,
+		playRate,
+		returnValueType,
+		timeToStartMontageAt,
+		bStopAllMontages);
 
-	return Montage_PlayWithBlendIn(montage, blendIn, playRate, returnValueType, timeToStartMontageAt, bStopAllMontages);
+	if (montage->HasRootMotion())
+	{
+		UKMPawnMoverComponent* pawnMoverComponent =
+			GetOwningActor()->FindComponentByClass<UKMPawnMoverComponent>();
+
+		if (!IsValid(pawnMoverComponent))
+		{
+			return 0.f;
+		}
+
+		pawnMoverComponent->CancelFeaturesWithTag(
+			Mover_AnimRootMotion_Montage, true);
+
+		TSharedPtr<FEMLayeredMove_AnimRootMotion> newAnimRootMotion =
+			MakeShared<FEMLayeredMove_AnimRootMotion>();
+
+		newAnimRootMotion->Priority = 1;
+		newAnimRootMotion->MixMode =
+			EMoveMixMode::OverrideAllExceptVerticalVelocity;
+
+		newAnimRootMotion->MontageState.Montage = montage;
+		newAnimRootMotion->MontageState.PlayRate = playRate;
+		newAnimRootMotion->MontageState.CurrentPosition = 0.f;
+		newAnimRootMotion->MontageState.bEnableAutoBlendOut =
+			montage->bEnableAutoBlendOut;
+		newAnimRootMotion->MontageState.BlendOutTimeSeconds =
+			montage->BlendOut.GetBlendTime();
+
+		newAnimRootMotion->DurationMs = -1.f;
+
+		pawnMoverComponent->QueueLayeredMove(newAnimRootMotion);
+	}
+
+	return result;
 }
 
-#endif
+float UKMAnimInstance::Montage_PlayForRootMotion(
+	UAnimMontage* montage,
+	float playRate,
+	EMontagePlayReturnType returnValueType,
+	float timeToStartMontageAt,
+	bool bStopAllMontages)
+{
+	return Montage_PlayWithBlendInForRootMotion(
+		montage,
+		FAlphaBlendArgs(),
+		playRate,
+		returnValueType,
+		timeToStartMontageAt,
+		bStopAllMontages);
+}
+
+#endif	

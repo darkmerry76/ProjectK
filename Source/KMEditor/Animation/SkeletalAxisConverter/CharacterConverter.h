@@ -69,10 +69,12 @@ public:
     );
     
     static bool ConvertAll(
-    USkeleton* SourceSkeleton,
-    USkeleton* TargetSkeleton,
-    const FString& OutputFolder
-);
+        USkeleton* SourceSkeleton,
+        USkeleton* TargetSkeleton,
+        const FString& OutputFolder,
+        USkeletalMesh* TargetSkeletalMesh = nullptr,
+        double ScaleFactor = 1.0
+    );
 
     static void CommandConvertAll(
         const TArray<FString>& Args

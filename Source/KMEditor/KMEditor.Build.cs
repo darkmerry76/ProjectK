@@ -38,6 +38,9 @@ public class KMEditor : ModuleRules
 			"EMMartialArtsEditor",
 			"Persona",
 			"SkeletalMeshUtilitiesCommon",
+			"MeshDescription",
+			"SkeletalMeshDescription",
+			"AssetRegistry",
 			"GameplayTags",
 			"Json"
 		});

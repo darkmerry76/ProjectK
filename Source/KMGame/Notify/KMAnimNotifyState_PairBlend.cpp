@@ -61,6 +61,10 @@ void UKMAnimNotifyState_PairBlend::FollowAnimation(const USkeletalMeshComponent*
 		
 		for (auto characterItr : characters)
 		{
+			if (!IsValid(characterItr))
+			{
+				continue;
+			}
 			if (FAnimMontageInstance* leaderMontageInstance = UKMUtil::FindMontageInstaceTagByCharacter(characterItr, LeaderMontageInstanceTag))
 			{
 				pairContext->LeaderCharacterInstance = characterItr->GetCharacterInstance();
