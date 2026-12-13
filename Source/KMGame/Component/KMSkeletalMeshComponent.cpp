@@ -75,6 +75,7 @@ void UKMSkeletalMeshComponent::SetMaterial(int32 elementIndex, UMaterialInterfac
 
 void UKMSkeletalMeshComponent::FinalizeBoneTransform()
 {	
+	Super::FinalizeBoneTransform();
 	for (auto childComp : TransformUpdateComponentChilds)
 	{
 		if (!childComp.IsValid())
@@ -88,7 +89,6 @@ void UKMSkeletalMeshComponent::FinalizeBoneTransform()
 		}
 		transformUpdateInterface->UpdateTransform(GetWorld()->GetDeltaSeconds() * GetOwner()->CustomTimeDilation);
 	}
-	Super::FinalizeBoneTransform();
 }
 
 void UKMSkeletalMeshComponent::RestoreDefaultRelativeTransform()

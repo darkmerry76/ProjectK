@@ -18,6 +18,12 @@ protected:
 	
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)
 	FName DefaultWeaponItem = NAME_None;
+	
+	UPROPERTY(EditAnywhere, BlueprintReadWrite)
+	FName LeftWeaponSocketName = TEXT("Bip001-L-Hand");
+	
+	UPROPERTY(EditAnywhere, BlueprintReadWrite)
+	FName RightWeaponSocketName = TEXT("Bip001-R-Hand");
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly)
 	TObjectPtr<class UKMAnimationSetTag> AnimsetTag;
@@ -30,7 +36,7 @@ protected:
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly)
 	TObjectPtr<class USceneComponent> CameraTarget;
-
+	
 	UPROPERTY(Transient, BlueprintReadOnly)
 	TObjectPtr<class UKMItemAppearanceInstance> WeaponInstance;
 

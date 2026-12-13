@@ -223,7 +223,7 @@ void UKMAnimNotifyState_Animation::NotifyEnd(USkeletalMeshComponent* meshComp, U
 				{
 					if (FAnimMontageInstance* montageInstance = targetAnimInstance->GetActiveInstanceForMontage((*currContext)->ActivatedMontage))
 					{
-						targetAnimInstance->Montage_Stop(0.1f, (*currContext)->ActivatedMontage);
+						targetAnimInstance->Montage_Stop(SlotBlendOutTime, (*currContext)->ActivatedMontage);
 					}
 				}
 				if (SlotType == EKMAnimSlotType::OverrideSlot)

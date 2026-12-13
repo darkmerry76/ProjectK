@@ -97,6 +97,9 @@ const FGameplayTag FKMGameplayTagName::Anim_Landing_Front_2 = FGameplayTag::Requ
 const FGameplayTag FKMGameplayTagName::Anim_Landing_Back_0 = FGameplayTag::RequestGameplayTag(TEXT("Anim.Landing.Back.0"));
 const FGameplayTag FKMGameplayTagName::Anim_Landing_Back_1 = FGameplayTag::RequestGameplayTag(TEXT("Anim.Landing.Back.1"));
 const FGameplayTag FKMGameplayTagName::Anim_Landing_Back_2 = FGameplayTag::RequestGameplayTag(TEXT("Anim.Landing.Back.2"));
+const FGameplayTag FKMGameplayTagName::Anim_Carry_Start = FGameplayTag::RequestGameplayTag(TEXT("Anim.Carry.Start"));
+const FGameplayTag FKMGameplayTagName::Anim_Carry_Holding = FGameplayTag::RequestGameplayTag(TEXT("Anim.Carry.Holding"));
+const FGameplayTag FKMGameplayTagName::Anim_Carry_Putdown = FGameplayTag::RequestGameplayTag(TEXT("Anim.Carry.Putdown"));
 
 void FKMGameplayTagContainer::AddTag(const FGameplayTag& tagToAdd)
 {

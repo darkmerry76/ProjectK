@@ -162,7 +162,7 @@ void AKMPawnBase::SetMovementMode(EMovementMode newMovementMode, uint8 newCustom
 
 UMeshComponent* AKMPawnBase::GetPlacementMeshComponent() const
 {
-	return nullptr;
+	return PlacementMeshComponent;
 }
 
 UKMAttachedBlendingComponent* AKMPawnBase::GetAttachedBlendingComponent() const

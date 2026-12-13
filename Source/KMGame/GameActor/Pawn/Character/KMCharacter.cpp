@@ -51,7 +51,7 @@ void AKMCharacter::BeginPlay()
 		WeaponInstance = itemActorCDO->CreateInstance(this, itemPDA->InstanceClass);
 		WeaponInstance->Spawn();
 
-		WeaponInstance->Equip(GetMesh(), TEXT("Bip001-L-Hand"));
+		WeaponInstance->Equip(GetMesh(), LeftWeaponSocketName);
 	}
 }
 
@@ -151,7 +151,7 @@ UAnimMontage* AKMCharacter::GetAnimationTag(FGameplayTag tag) const
 float AKMCharacter::MontqagePlay(UAnimMontage* animMontage, float playRate, EMontagePlayReturnType returnValueType, float timeToStartMontageAt, bool bStopAllMontages)
 {
 	UAnimInstance* animInstance = Cast<UAnimInstance>(GetMesh()->GetAnimInstance());
-	if (!IsValid(animMontage))
+	if (!IsValid(animInstance))
 	{
 		return 0.f;
 	}

@@ -42,6 +42,7 @@ public class KMEditor : ModuleRules
 			"SkeletalMeshDescription",
 			"AssetRegistry",
 			"GameplayTags",
+			"SkeletalMeshModifiers",
 			"Json"
 		});
 		

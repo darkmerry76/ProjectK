@@ -103,6 +103,9 @@ public:
 	static const FGameplayTag Anim_Landing_Back_0;
 	static const FGameplayTag Anim_Landing_Back_1;
 	static const FGameplayTag Anim_Landing_Back_2;
+	static const FGameplayTag Anim_Carry_Start;
+	static const FGameplayTag Anim_Carry_Holding;
+	static const FGameplayTag Anim_Carry_Putdown;
 };
 
 class KMGAME_API FKMGameplayTagContainer
