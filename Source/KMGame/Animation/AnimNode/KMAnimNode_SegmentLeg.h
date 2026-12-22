@@ -44,25 +44,28 @@ struct KMGAME_API FKMSegmentLegSettings
     float HeadHeightOffset = 0.f;
     UPROPERTY(EditAnywhere, Category="Body")
     float TailHeightOffset = 0.f;
-    UPROPERTY(EditAnywhere, Category="Body", meta=(ClampMin="0"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Body", meta=(ClampMin="0"))
     float GroundHeightSmoothTime = 0.15f;
     UPROPERTY(EditAnywhere, Category="Body", meta=(ClampMin="0", ClampMax="85"))
     float MaxSpinePitch = 20.f;
-    UPROPERTY(EditAnywhere, Category="Body", meta=(ClampMin="0", ClampMax="85"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Body", meta=(ClampMin="0", ClampMax="85"))
     float MaxSpinePitchChange = 12.f;
-    UPROPERTY(EditAnywhere, Category="Body", meta=(ClampMin="0"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Body", meta=(ClampMin="0"))
     float MaxHeightAdjustment = 100.f;
-    UPROPERTY(EditAnywhere, Category="Body", meta=(ClampMin="0", ClampMax="1"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Body", meta=(ClampMin="0", ClampMax="1"))
     float SpineHeightSmoothing = 0.8f;
     UPROPERTY(EditAnywhere, Category="Body", meta=(ClampMin="0", ClampMax="2"))
     float BodyDynamicsStrength = 1.f;
     // Maximum support-driven vertical offset, in component-space cm.
     UPROPERTY(EditAnywhere, Category="Body", meta=(ClampMin="0", ClampMax="100"))
     float BobAmplitude = 15.f;
-    UPROPERTY(EditAnywhere, Category="Body", meta=(ClampMin="0.04", ClampMax="1"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Body", meta=(ClampMin="0.04", ClampMax="1"))
     float BobResponseTime = 0.16f;
     UPROPERTY(EditAnywhere, Category="Body", meta=(ClampMin="0", ClampMax="35"))
     float MaxRollAngle = 9.f;
+    // Add subtle roll toward the loaded stance side. Zero retains legacy roll.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Body", meta=(ClampMin="0", ClampMax="1"))
+    float GroundLoadRollWeight = 0.25f;
     // Uniform scale about leg root, including hip offset and articulated bones.
     UPROPERTY(EditAnywhere, Category="Shape", meta=(DisplayName="Leg Scale", ClampMin="0.1", ClampMax="2.0", UIMin="0.4", UIMax="1.5"))
     float LegLengthScale = 1.f;
@@ -94,51 +97,164 @@ struct KMGAME_API FKMSegmentLegSettings
     // Cap high-speed cadence; the speed ratio remains continuous below the cap.
     UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.1", ClampMax="20.0"))
     float MaxWalkFrequency = 6.f;
+    // Master gait variation multiplier. 1 preserves the authored V3.22
+    // shape, timing and segment spread; 0 removes their variation.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.0", ClampMax="1.0"))
+    float GaitVariation = 1.f;
+    // V3.30: target active gait fraction. In dynamic participation mode,
+    // neighboring legs exchange roles without fixed groups. 1 = ordinary gait.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.16", ClampMax="1.0", EditCondition="HeavyCoordinatedTiming"))
+    float LegParticipationRatio = 1.f;
+    // V3.31: pose-only polish for already resting same-side neighbors.
+    // Does not select resting legs, change phase, or share a world anchor.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints"))
+    bool bIsRestClusteringEnabled = true;
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.0", ClampMax="1.0", EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled"))
+    float RestClusterStrength = 0.85f;
+    // Longitudinal foot spacing as a fraction of current neighboring hip spacing.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.10", ClampMax="1.0", EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled"))
+    float RestClusterSpacingRatio = 0.15f;
+    // Approximate 95% settling time (seconds); existing wake blend releases the offset.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.03", ClampMax="0.30", EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled"))
+    float RestClusterBlendTime = 0.08f;
     // Deterministic test gait: exact half-cycle side offset, equal swing/stance,
     // generic organic variation disabled. Heavy independent timing overrides this lock.
-    UPROPERTY(EditAnywhere, Category="Walking")
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking")
     bool StrictAlternatingGait = true;
     // Heavy only: independent shape variety, even with strict phase locking.
     // 0 = uniform V3.11 style, 1 = authored Heavy stride/lift/bend ranges.
-    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.0", ClampMax="1.0"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.0", ClampMax="1.0"))
     float HeavyStepVariationStrength = 1.f;
-    // Heavy only. OFF restores the V3.12 master-clock gait.
-    UPROPERTY(EditAnywhere, Category="Walking")
+    // Heavy only: bounded phase variation around a shared traveling wave.
+    // OFF allows the legacy V3.13 independent timing option below.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking")
+    bool HeavyCoordinatedTiming = true;
+    // Default direction is tail to head, independently of legacy wave direction.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(EditCondition="HeavyCoordinatedTiming"))
+    bool HeavyTailToHeadWave = true;
+    // Per-pair phase progression, independent of physical spine spacing.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(EditCondition="HeavyCoordinatedTiming"))
+    bool EnableAlternatingSegmentGait = true;
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.0", ClampMax="1.0", EditCondition="HeavyCoordinatedTiming && EnableAlternatingSegmentGait"))
+    float SegmentPhaseOffset = 0.50f;
+    // Bounded deterministic phase spread; existing per-cycle jitter is retained.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.0", ClampMax="0.20", EditCondition="HeavyCoordinatedTiming && EnableAlternatingSegmentGait"))
+    float SegmentPhaseVariation = 0.08f;
+    // Duty factor at ReferenceMoveSpeed and at twice that speed.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(DisplayName="Stance Ratio (Heavy)", ClampMin="0.10", ClampMax="0.60", EditCondition="HeavyCoordinatedTiming"))
+    float HeavyWalkStanceRatio = 0.42f;
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.10", ClampMax="0.60", EditCondition="HeavyCoordinatedTiming"))
+    float HeavyFastStanceRatio = 0.25f;
+    // Heavy coordinated gait: match nominal stride to speed and stance time.
+    // StrideLength and geometric spacing/reach remain upper bounds.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(EditCondition="HeavyCoordinatedTiming"))
+    bool VelocityDrivenStride = true;
+    // Continuous release, recovery and touchdown shape (0 = legacy reach).
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0", ClampMax="1", EditCondition="HeavyCoordinatedTiming"))
+    float RecoverySmoothness = 0.75f;
+    // Fraction of the airborne phase used to transition out of push-off.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.10", ClampMax="0.45", EditCondition="HeavyCoordinatedTiming"))
+    float ToeOffFraction = 0.24f;
+    // Late-stance FK bend preference; never changes the planted endpoint.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0", ClampMax="1", EditCondition="HeavyCoordinatedTiming"))
+    float PushOffStrength = 0.6f;
+    // Runtime, ground-IK Heavy coordinated gait only. Individual legs may
+    // release ahead of the nominal wave when the stance approaches full reach.
+    UPROPERTY()
+    bool AdaptiveFootRelease = false;
+    UPROPERTY()
+    float ReleaseReachRatio = 0.88f;
+    UPROPERTY()
+    float ReleasePredictionTime = 0.04f;
+    // Soft contact-time goal, overridden by a geometrically urgent release.
+    UPROPERTY()
+    float MinimumStanceTime = 0.06f;
+    // Maximum trailing distance along the actual segment travel direction,
+    // expressed as a fraction of the physical chain reach.
+    UPROPERTY()
+    float MaxRearLagRatio = 0.30f;
+    // Maximum per-leg forward recovery speed / normal swing-rate multiplier.
+    UPROPERTY()
+    float RecoveryCatchUpSpeed = 1.8f;
+    UPROPERTY()
+    bool AdaptiveSwingDuration = false;
+    UPROPERTY()
+    bool EmergencyRearRelease = false;
+    // Legacy V3.13 mode. OFF (with coordinated timing OFF) restores V3.12.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(EditCondition="!HeavyCoordinatedTiming"))
     bool HeavyIndependentTiming = true;
-    // 0 = V3.12 timing; 1 = independent per-step duration, duty factor and hover.
-    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.0", ClampMax="1.0", EditCondition="HeavyIndependentTiming"))
+    // Coordinated: 0 = regular wave; 1 = bounded timing/duty variation.
+    // Independent: 0 = V3.12 timing; 1 = V3.13 independent variation.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.0", ClampMax="1.0", EditCondition="HeavyCoordinatedTiming || HeavyIndependentTiming"))
     float HeavyTimingVariation = 1.f;
     // Soft phase attraction, never a phase reset. 0 = free-running local clocks.
-    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.0", ClampMax="1.0", EditCondition="HeavyIndependentTiming"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.0", ClampMax="1.0", EditCondition="!HeavyCoordinatedTiming && HeavyIndependentTiming"))
     float HeavyPhaseCoupling = 0.25f;
     UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0"))
     float StrideLength = 65.f;
     UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0"))
     float StepHeight = 18.f;
-    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.1", ClampMax="0.95", EditCondition="!StrictAlternatingGait"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.1", ClampMax="0.95", EditCondition="!StrictAlternatingGait"))
     float StanceRatio = 0.5f;
-    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.1", ClampMax="6.0"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.1", ClampMax="6.0"))
     float BodyWaveCycles = 1.5f;
-    UPROPERTY(EditAnywhere, Category="Walking", meta=(EditCondition="!StrictAlternatingGait"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(EditCondition="!StrictAlternatingGait"))
     float LeftRightPhaseOffset = 180.f;
-    UPROPERTY(EditAnywhere, Category="Walking")
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking")
     bool WaveHeadToTail = true;
-    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0", ClampMax="1"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0", ClampMax="1"))
     float OrganicStrength = 0.15f;
     UPROPERTY(EditAnywhere, Category="Foot IK")
     bool EnableFootGroundIK = true;
+    // V3.27: stance-only world constraint, independent of the gait clock.
+    UPROPERTY(EditAnywhere, Category="Foot IK", meta=(EditCondition="EnableFootGroundIK"))
+    bool EnableFootLock = true;
+    // V3.30: dynamic local gait participation. No shared XY target and
+    // no fixed group size. Retain the property name for existing assets.
+    UPROPERTY(EditAnywhere, Category="Foot IK", meta=(EditCondition="HeavyCoordinatedTiming"))
+    bool EnableSharedFootprints = false;
+    // Maximum distance from the predicted normal landing, in leg reach units.
+    UPROPERTY()
+    float SharedFootprintSearchRatio = 0.85f;
+    UPROPERTY()
+    float SharedFootprintMaxAge = 2.f;
+    // Legacy fixed group size, retained only for serialized settings.
+    UPROPERTY()
+    int32 SharedFootprintLegCount = 3;
+    // Legacy footprint radius; retained for existing serialized settings.
+    UPROPERTY()
+    float FootprintClusterRadius = 6.f;
+    UPROPERTY()
+    float FootprintReuseProbability = 0.85f;
+    UPROPERTY()
+    bool AllowClusterOverlap = false;
     // Per-leg transition from FK to reachable ground IK, in seconds.
-    UPROPERTY(EditAnywhere, Category="Foot IK", meta=(ClampMin="0", ClampMax="1"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Foot IK", meta=(ClampMin="0", ClampMax="1"))
     float GroundIKBlendTime = 0.15f;
+    // Retain a world anchor through brief asynchronous trace gaps.
+    UPROPERTY()
+    float FootLockGroundGraceTime = 0.10f;
+    // Finish interrupted swings without snapping when movement stops.
+    UPROPERTY()
+    float FootLandingBlendTime = 0.12f;
+    // Smooth reacquisition after losing support or exceeding physical reach.
+    UPROPERTY()
+    float FootReplantBlendTime = 0.18f;
+    // Soft reach budget for the swing phase; preserves a bend within physical reach.
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Foot IK", meta=(ClampMin="0.70", ClampMax="1.0"))
+    float SwingReachRatio = 0.94f;
+    // Endpoint-priority FABRIK iterations for an actual grounded stance.
+    UPROPERTY()
+    int32 FootLockIKIterations = 24;
     UPROPERTY(EditAnywhere, Category="Foot IK")
     float FootGroundOffset = 2.f;
-    UPROPERTY(EditAnywhere, Category="Foot IK", meta=(ClampMin="0"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Foot IK", meta=(ClampMin="0"))
     float FootClearance = 5.f;
     UPROPERTY(EditAnywhere, Category="Foot IK", meta=(ClampMin="0", ClampMax="1"))
     float SeparationStrength = 1.f;
     UPROPERTY(EditAnywhere, Category="Foot IK", meta=(ClampMin="0.1", ClampMax="2"))
     float TipLengthRatio = 1.f;
-    UPROPERTY(EditAnywhere, Category="Foot IK", meta=(ClampMin="1", ClampMax="16"))
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Foot IK", meta=(ClampMin="1", ClampMax="16"))
     int32 IKIterations = 8;
     UPROPERTY(EditAnywhere, Category="Terrain Query", meta=(ClampMin="0"))
     float GroundTraceUp = 150.f;
@@ -261,9 +377,97 @@ private:
     double TraceElapsed = 1.0;
     struct FFootPlantState
     {
-        bool bValid = false;
+        bool bValid = false; // swing trajectory initialized
         bool bSwing = false;
         bool bGroundReachable = false;
+        bool bIsAnchorLocked = false; // independent of gait frequency
+        double AnchorMissTime = 0.0;
+        // Release the old endpoint smoothly into the existing nominal swing.
+        bool bIsLockReleaseActive = false;
+        double LockReleaseElapsed = 0.0;
+        double LockReleaseDuration = 0.1;
+        FVector LockReleaseOffsetWorld = FVector::ZeroVector;
+        bool bIsLanding = false;
+        bool bNeedsReplant = false;
+        bool bHasActualFoot = false;
+        double LandingElapsed = 0.0;
+        double LandingDuration = 0.0;
+        FVector LandingStartWorld = FVector::ZeroVector;
+        FVector LandingEndWorld = FVector::ZeroVector;
+        FVector LastActualFootWorld = FVector::ZeroVector;
+        // Predicted world-space landing. Update only early in swing;
+        // hold XY fixed for the approach and subsequent touchdown.
+        bool bHasSwingPlan = false;
+        bool bHasSwingGround = false;
+        uint32 SwingPlanSerial = 0;
+        double SwingGroundMissTime = 0.0;
+        FVector SwingPlanWorld = FVector::ZeroVector;
+        double SwingGroundZ = 0.0;
+        // Actual per-leg support duration and hip motion from the preceding
+        // evaluation. Previous raw hip excludes body-reaction bob/roll.
+        double StanceElapsed = 0.0;
+        double LastPhysicalReach = 0.0;
+        bool bHasPreviousHip = false;
+        FVector PreviousHipWorld = FVector::ZeroVector;
+        FVector PreviousHipReaction = FVector::ZeroVector;
+        // A local phase override advances this leg only and rejoins the
+        // shared wave in stance, never by restarting an active swing.
+        bool bAdaptiveCycle = false;
+        bool bIsClusterHolding = false;
+        // V3.30: hold a selected stance pose in body space, not a world anchor.
+        bool bIsParticipationResting = false;
+        bool bIsParticipationWaking = false;
+        bool bParticipationWakePending = false;
+        bool bParticipationStartValid = false;
+        double ParticipationAge = 0.0;
+        double ParticipationHipGapWorld = 0.0;
+        FVector ParticipationStartBodyLocal = FVector::ZeroVector;
+        // Reversible pose offset; never modify the original captured stance.
+        FVector RestClusterOffsetBodyLocal = FVector::ZeroVector;
+        double ParticipationHoldSweep = 0.0;
+        double ParticipationHoldPush = 0.0;
+        double ParticipationWakeDuration = 0.15;
+        bool bParticipationWasNominalSwing = false;
+        bool bParticipationHasNominalPhase = false;
+        uint32 AdaptiveSerial = 0;
+        double AdaptivePhase = 0.0;
+        double AdaptiveSwing = 0.5;
+        double AdaptiveRate = 1.0;
+        double AdaptiveSwingRate = 1.0;
+        double RearLagRatio = 0.0;
+        FVector RecoveryTravelDirectionCS = FVector::ZeroVector;
+        double RecoveryLocalSpeed = 0.0;
+        bool bCatchUpCycleValid = false;
+        uint32 CatchUpSerial = 0;
+        double SwingCatchUpFactor = 1.0;
+        double SwingForwardProgress = 0.0;
+        double AdaptiveStanceAge = 0.0;
+        double AdaptivePreviousStride = 1.0;
+        double AdaptiveStartSweep = -1.0;
+        double AdaptiveStartPush = 1.0;
+
+        void BeginLanding(const FVector& start, const FVector& end, double duration)
+        {
+            LandingStartWorld = start;
+            LandingEndWorld = end;
+            LandingElapsed = 0.0;
+            LandingDuration = duration;
+            bIsLanding = true;
+            AnchorMissTime = 0.0;
+        }
+
+        FVector AdvanceLanding(double deltaTime)
+        {
+            LandingElapsed = FMath::Min(LandingDuration, LandingElapsed + FMath::Max(0.0, deltaTime));
+            const double t = LandingDuration > UE_SMALL_NUMBER
+                ? FMath::Clamp(LandingElapsed / LandingDuration, 0.0, 1.0) : 1.0;
+            return FMath::Lerp(LandingStartWorld, LandingEndWorld, t*t*(3.0 - 2.0*t));
+        }
+
+        bool IsLandingComplete() const
+        {
+            return LandingElapsed >= LandingDuration;
+        }
         double GroundIKAlpha = 0.0;
         // Store the last unblended correction in body-local orientation,
         // not an airborne world-space foot lock.
@@ -273,6 +477,76 @@ private:
         FVector LastTarget = FVector::ZeroVector;
     };
     TArray<FFootPlantState> FootPlants;
+    double ParticipationLowSupportTime = 0.0;
+    int32 DebugParticipationActive = 0;
+    int32 DebugParticipationResting = 0;
+    int32 DebugParticipationWaking = 0;
+    int32 DebugParticipationTarget = 0;
+    int32 DebugRestClusterPairs = 0;
+    int32 DebugRestClusterTriples = 0;
+    void UpdateLegParticipation();
+    bool IsDynamicParticipationEnabled() const;
+    int32 DebugFootprintGroups = 0;
+    int32 DebugGroupWaiting = 0;
+    int32 DebugGroupHandoffs = 0;
+    struct FFootprint
+    {
+        FVector Point = FVector::ZeroVector; // world-space ground target including offset
+        double Time = 0.0;
+        uint64 Id = 0;
+        uint64 ClusterId = 0;
+        int32 OriginPair = INDEX_NONE;
+        int32 ClusterSize = 2;
+        FVector ClusterCenter = FVector::ZeroVector;
+        FVector ClusterForward = FVector::ZeroVector;
+        double ClusterTime = 0.0;
+    };
+    struct FFootprintTrack
+    {
+        TArray<FFootprint, TInlineAllocator<8>> Released;
+        FFootprint Contact;
+        FFootprint Plan;
+        uint32 Cycle = 0;
+        uint64 LastUsedSource = 0;
+        uint64 LastUsedCluster = 0;
+        bool bIsCycleValid = false;
+        bool bHasContact = false;
+        bool bHasPlan = false;
+        bool bIsPlanAccepted = false;
+        bool bIsPlanRejected = false;
+        double PlanAlpha = 0.0;
+    };
+    // One bounded release gate per confirmed world-space footprint cluster.
+    struct FClusterReleaseState
+    {
+        double FirstRequestTime = -1.0;
+        double ReleaseTime = -1.0;
+        double LastReleaseTime = -1.0;
+        double LastSeenTime = 0.0;
+    };
+    TMap<uint64, FClusterReleaseState> ClusterReleases;
+    int32 DebugClusterWaiting = 0;
+    int32 DebugClusterReleased = 0;
+    int32 DebugClusterEmergency = 0;
+    TArray<FFootprintTrack> FootprintTracks;
+    TArray<FGroundSample> FootprintGround;
+    double FootprintTime = 0.0;
+    uint64 NextFootprintId = 1;
+    FVector PreviousFootprintMeshPosition = FVector::ZeroVector;
+    bool bIsFootprintMeshPositionValid = false;
+    int32 DebugSharedPlans = 0;
+    int32 DebugSharedLandings = 0;
+    int32 DebugMaxClusterSpan = 0;
+    int32 DebugFootprintContacts = 0;
+    int32 DebugFootprintHistory = 0;
+    double DebugSharedLandingError = 0.0;
+    void ResetFootprints();
+    bool IsSharedFootprintsEnabled() const;
+    void PrepareFootprintCycles(const FTransform& meshWorld);
+    bool IsClusterLandingClear(int32 index, const FFootprint& plan, double minDistance, bool bCheckReservations) const;
+    bool FindSharedFootprint(int32 index, const FTransform& meshWorld, const FVector& predictedHip,
+        const FVector& predictedLanding, const FVector& forward, const FVector& lateral, double restWidth,
+        double reach, double secondsUntilLanding, FFootprint& result) const;
     enum class EStepStage : uint8 { Release, Fold, Reach, Plant, Load, Push };
     struct FOrganicStep
     {
@@ -292,10 +566,17 @@ private:
         EStepStage Stage = EStepStage::Load;
     };
     TArray<FOrganicStep> OrganicSteps;
+    // Per-evaluation effective steps; OrganicSteps and GaitClock are untouched.
+    TArray<FOrganicStep> RuntimeSteps;
+    void UpdateAdaptiveSteps(const FTransform& meshWorld);
     EKMSegmentLegPreset OrganicPreset = EKMSegmentLegPreset::Balanced;
     bool bOrganicPreview = false;
     bool bOrganicFrozen = false;
     bool bIsOrganicIndependent = false;
+    bool bIsOrganicCoordinated = false;
+    bool IsHeavyCoordinatedTiming() const;
+    double GetHeavyStanceGoal() const;
+    void UpdateHeavyCoordinatedStep(FOrganicStep& step, int32 index, bool bResample) const;
     bool IsHeavyIndependentTiming() const;
     void SampleHeavyTiming(FOrganicStep& step, int32 index) const;
     void AdvanceHeavyTiming(double advance);
@@ -314,6 +595,16 @@ private:
     double DebugBodyRoll = 0.0;
     double DebugFootHeightDifference = 0.0;
     int32 DebugPlantedFeet = 0;
+    int32 DebugAdaptiveReleased = 0;
+    int32 DebugAdaptiveEmergency = 0;
+    int32 DebugAdaptiveDeferred = 0;
+    int32 DebugAdaptiveActive = 0;
+    double DebugMaxStanceReach = 0.0;
+    double DebugMaxRearLag = 0.0;
+    int32 DebugRearReleased = 0;
+    int32 DebugCatchUpSwings = 0;
+    int32 DebugFootLockReleased = 0;
+    double DebugFootLockError = 0.0;
     int32 DebugSeparatedPairs = 0;
     double DebugRemainingOverlap = 0.0;
     EKMSegmentLegPreset PreviousGaitPreset = EKMSegmentLegPreset::Balanced;
@@ -328,6 +619,7 @@ private:
     void SolveLegs(FComponentSpacePoseContext& Output, const FTransform& MeshWorld, const TArray<FTransform>& OriginalBody, const TArray<FTransform>& AdjustedBody, TArray<FBoneTransform>& OutBoneTransforms);
     void SolveLegIK(TArray<FTransform, TInlineAllocator<8>>& Solved, FVector& Tip, const FVector& Target,
         const FVector& Forward, double JointCorridor) const;
+    void SolveLockedLegIK(TArray<FTransform, TInlineAllocator<8>>& solved, FVector& tip, const FVector& target) const;
     static FKMSegmentLegSettings MakePreset(EKMSegmentLegPreset InPreset);
     FTransform ReferenceComponentTransform(FCompactPoseBoneIndex Index, const FBoneContainer& RequiredBones) const;
     bool BuildLeg(int32 PairIndex, bool bLeft, const FBoneContainer& RequiredBones, FKMSegmentLegRuntime& Leg) const;

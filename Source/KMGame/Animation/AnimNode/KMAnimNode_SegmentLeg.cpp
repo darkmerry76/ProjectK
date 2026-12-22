@@ -25,6 +25,29 @@ namespace
     constexpr float MaxBodyFallSpeed = 300.f;
     constexpr float GroundMissHoldTime = 0.15f;
     constexpr int32 SpineSmoothingIterations = 3;
+    // Store only a scalar world-Z correction relative to the procedural target.
+    // When trace support disappears, fade that scalar; never retain world XY.
+    void UpdateHeightOnlyCorrection(double dt, double blendTime, double smoothingTime,
+        bool bHit, double desiredHeight, double& correction, double& alpha, uint8& valid)
+    {
+        const double safeDt = FMath::Max(0.0, dt);
+        const double blendStep = blendTime > UE_SMALL_NUMBER ? safeDt/blendTime : 1.0;
+        const double goal = bHit ? 1.0 : 0.0;
+        alpha = FMath::Clamp(alpha + FMath::Clamp(goal - alpha, -blendStep, blendStep), 0.0, 1.0);
+        if (bHit)
+        {
+            const double weight = valid != 0 && smoothingTime > UE_SMALL_NUMBER
+                ? 1.0 - FMath::Exp(-safeDt/smoothingTime) : 1.0;
+            correction = FMath::Lerp(correction, desiredHeight, weight);
+            valid = 1;
+        }
+        else if (alpha <= UE_SMALL_NUMBER)
+        {
+            correction = 0.0;
+            valid = 0;
+        }
+    }
+
     constexpr float MaxFootHeightSpeed = 600.f;
     constexpr float FootHeightInterpSpeed = 15.f;
 
@@ -99,6 +122,160 @@ namespace
         return (progress - hoverFraction) / (1.0 - hoverFraction);
     }
 
+    // A stable random value for a signed cycle index (negative cycles occur
+    // during initial wave offsets). Unsigned arithmetic intentionally wraps.
+    double HeavyCycleNoise(int32 pairIndex, uint32 cycle, uint32 channel)
+    {
+        uint32 value = static_cast<uint32>(pairIndex)*0x9e3779b9u
+            + cycle*0x27d4eb2du + channel*0x85ebca6bu + 0xc2b2ae35u;
+        value = (value ^ (value >> 16))*0x85ebca6bu;
+        value = (value ^ (value >> 13))*0xc2b2ae35u;
+        value ^= value >> 16;
+        return 2.0*static_cast<double>(value & 0x00ffffffu)/16777216.0 - 1.0;
+    }
+
+    double HeavyCycleBoundary(const FKMSegmentLegRuntime& leg, int32 cycle, double strength)
+    {
+        const uint32 seed = static_cast<uint32>(cycle);
+        // Same-cycle paired feet share the larger variation. A much smaller
+        // side-specific term permits natural asymmetry around the 180-degree offset.
+        const double pair = 0.027*HeavyCycleNoise(leg.PairIndex, seed, 1u);
+        const double side = 0.014*HeavyCycleNoise(leg.PairIndex, seed, leg.bLeft ? 2u : 3u);
+        return static_cast<double>(cycle) + (pair + side)*strength;
+    }
+
+    // Center the actual forward reach inside the longer airborne interval.
+    // Its window is shorter than half a master cycle, so paired legs advance
+    // alternately even though both may be airborne at the same time.
+    double GetHeavyReachProgress(double progress, double swing)
+    {
+        const double halfWidth = FMath::Min(0.35, 0.18/swing);
+        return FMath::SmoothStep(0.5 - halfWidth, 0.5 + halfWidth, progress);
+    }
+
+    double Smoother01(double value)
+    {
+        const double t = FMath::Clamp(value, 0.0, 1.0);
+        return t*t*t*(t*(t*6.0 - 15.0) + 10.0);
+    }
+
+    double SmoothRange(double a, double b, double value)
+    {
+        return Smoother01((value - a)/FMath::Max(1.e-6, b - a));
+    }
+
+    double PolishedHeavyReach(double progress, double swing, double smoothness)
+    {
+        // Retain a concentrated central reach, but ease out of the rear
+        // anchor earlier and finish with zero endpoint velocity.
+        return FMath::Lerp(GetHeavyReachProgress(progress, swing),
+            Smoother01(progress), FMath::Clamp(smoothness, 0.0, 1.0));
+    }
+
+    double VelocityStanceTravel(double speed, double frequency, double stance, double cap)
+    {
+        if (frequency <= 1.e-6) return 0.0;
+        return FMath::Clamp(speed*stance/frequency, 0.0, FMath::Max(0.0, cap));
+    }
+
+    // Signed wrap-safe cycle offset; cycles are uint32 because the nominal
+    // Heavy clock can start on either side of zero.
+    double RelativeCyclePhase(uint32 serial, double phase, uint32 nominalSerial, double nominalPhase)
+    {
+        return static_cast<double>(static_cast<int32>(serial - nominalSerial)) + phase - nominalPhase;
+    }
+
+    // Only release a stance whose hip is moving away from its fixed foot.
+    // A frontward extended foot moving toward the body must be allowed to load.
+    bool IsAdaptiveReleaseCandidate(double currentRatio, double predictedRatio, double trendRatio,
+        double threshold, bool& bUrgent)
+    {
+        const bool bMovingAway = trendRatio > currentRatio + 1.e-4;
+        bUrgent = currentRatio >= 1.0
+            || (bMovingAway && (currentRatio >= 0.97 || predictedRatio >= 0.99));
+        return bUrgent || (bMovingAway && FMath::Max(currentRatio, predictedRatio) >= threshold);
+    }
+
+    double AdvanceAdaptivePhase(double phase, double swing, double advance, double gap)
+    {
+        if (phase < swing)
+        {
+            // A hitch cannot skip the touchdown. Do not speed up an active
+            // swing just to synchronize with the master.
+            return FMath::Min(swing, phase + FMath::Max(0.0, advance));
+        }
+        // Rejoin the travelling wave gradually during stance only. A positive
+        // gap means this leg began its recovery early.
+        const double rateScale = FMath::Clamp(1.0 - 3.0*gap, 0.25, 1.5);
+        return FMath::Min(1.0 - 1.e-9, phase + FMath::Max(0.0, advance)*rateScale);
+    }
+
+    enum class EClusterReleaseAction : uint8 { None, Hold, Release };
+
+    EClusterReleaseAction EvaluateClusterRelease(double now, double& firstRequest, double& releaseTime,
+        double& lastRelease, bool bRequested, bool bUrgent, bool bCanRelease, int32 confirmed, int32 expected, int32 depth, double frequency)
+    {
+        if (bRequested || bUrgent)
+        {
+            if (firstRequest < 0.0) firstRequest = now;
+        }
+        if (firstRequest < 0.0) return EClusterReleaseAction::None;
+        // At higher cadence, waiting consumes less wall time. Even with a
+        // missing follower, a group cannot hold indefinitely.
+        const double maxWait = FMath::Clamp((0.45 + 0.20*FMath::Max(0, expected - 2))/FMath::Max(0.1, frequency), 0.035, 0.25);
+        const double interval = FMath::Clamp(0.09/FMath::Max(0.1, frequency), 0.008, 0.03);
+        if (releaseTime < 0.0 && (bUrgent || confirmed >= expected || now - firstRequest >= maxWait))
+            releaseTime = now;
+        if (bUrgent)
+        {
+            lastRelease = now;
+            return EClusterReleaseAction::Release;
+        }
+        if (bCanRelease && releaseTime >= 0.0 && now + 1.e-6 >= releaseTime + interval*FMath::Max(0, depth)
+            && (lastRelease < 0.0 || now + 1.e-6 >= lastRelease + interval))
+        {
+            lastRelease = now;
+            return EClusterReleaseAction::Release;
+        }
+        // Not-yet-due members may continue their normal loading phase; only
+        // a requested lift is held at its last valid stance.
+        return bRequested ? EClusterReleaseAction::Hold : EClusterReleaseAction::None;
+    }
+
+    double RearRecoveryFactor(double rearLag, double limit, double maxFactor)
+    {
+        return FMath::Lerp(1.0, FMath::Max(1.0, maxFactor),
+            SmoothRange(0.04, FMath::Max(0.05, limit), rearLag));
+    }
+
+    double WarpRecoveryTime(double progress, double factor)
+    {
+        const double t = FMath::Clamp(progress, 0.0, 1.0);
+        return 1.0 - FMath::Pow(1.0 - t, FMath::Max(1.0, factor));
+    }
+
+    bool IsRearReleaseCandidate(double currentRear, double predictedRear, double limit,
+        bool bEmergency, bool& bUrgent)
+    {
+        // Direction is defined by actual travel: a foot in front has a
+        // negative signed lag, and never triggers this rule.
+        bUrgent = bEmergency && (currentRear >= limit || predictedRear >= limit + 0.08);
+        return bUrgent || FMath::Max(currentRear, predictedRear) >= limit;
+    }
+
+    double CatchUpProgress(double previous, double base, double required, double travel,
+        double localSpeed, double multiplier, double dt, double phase)
+    {
+        // The geometric catch-up term may only advance an airborne path,
+        // never move it backward or teleport it to the hip. Fade correction
+        // in after toe-off and out before touchdown.
+        const double gate = SmoothRange(0.0, 0.14, phase)*(1.0 - SmoothRange(0.78, 1.0, phase));
+        const double budget = travel > 1.e-6
+            ? FMath::Max(0.0, localSpeed)*FMath::Max(0.0, multiplier - 1.0)*dt*gate/travel : 0.0;
+        const double bounded = FMath::Min(required, previous + budget);
+        return FMath::Clamp(FMath::Max(FMath::Max(previous, base), bounded), 0.0, 1.0);
+    }
+
     double SafeLegScale(float Value)
     {
         return FMath::IsFinite(Value) ? FMath::Clamp(static_cast<double>(Value), 0.1, 2.0) : 1.0;
@@ -110,6 +287,24 @@ namespace
     {
         const double D = S.X * S.Y * S.Z;
         return !FMath::IsFinite(D) || FMath::Abs(D) <= UE_SMALL_NUMBER ? 0 : (D < 0.0 ? -1 : 1);
+    }
+
+    // Limit a prospective step in the body tangent plane. Preserve height
+    // whenever the radial budget allows it; never use this on a locked foot.
+    FVector LimitFreeFootReach(const FVector& point, const FVector& hip,
+        const FVector& up, double minReach, double maxReach)
+    {
+        const double radius = FMath::Max(minReach, maxReach);
+        const FVector delta = point - hip;
+        if (delta.SizeSquared() <= FMath::Square(radius))
+        {
+            return point;
+        }
+        const double height = FVector::DotProduct(delta, up);
+        const double clampedHeight = FMath::Clamp(height, -radius, radius);
+        const FVector planar = delta - up*height;
+        const double planarRadius = FMath::Sqrt(FMath::Max(0.0, radius*radius - clampedHeight*clampedHeight));
+        return hip + up*clampedHeight + planar.GetClampedToMaxSize(planarRadius);
     }
 
     FVector SafePlaneDirection(const FVector& Direction, const FVector& Up, const FVector& Fallback)
@@ -143,7 +338,7 @@ FKMSegmentLegSettings FKMAnimNode_SegmentLeg::MakePreset(EKMSegmentLegPreset InP
         S.LegExtensionRatio = 0.65f;
         S.WalkFrequency = 3.0f;
         S.StrideLength = 90.0f;
-        S.StepHeight = 35.0f;
+        S.StepHeight = 30.0f;
         S.StanceRatio = 0.5f;
         S.BodyWaveCycles = 1.25f;
         S.OrganicStrength = 0.1f;
@@ -197,14 +392,34 @@ void FKMAnimNode_SegmentLeg::ResolveSettings()
     if (!EnableDetailTuning)
     {
         ResolvedSettings = MakePreset(Preset);
-        return;
     }
-    switch (Preset)
+    else
     {
-    case EKMSegmentLegPreset::Heavy: ResolvedSettings = HeavyDetails; break;
-    case EKMSegmentLegPreset::Crawling: ResolvedSettings = CrawlingDetails; break;
-    case EKMSegmentLegPreset::Agile: ResolvedSettings = AgileDetails; break;
-    default: ResolvedSettings = BalancedDetails; break;
+        switch (Preset)
+        {
+        case EKMSegmentLegPreset::Heavy: ResolvedSettings = HeavyDetails; break;
+        case EKMSegmentLegPreset::Crawling: ResolvedSettings = CrawlingDetails; break;
+        case EKMSegmentLegPreset::Agile: ResolvedSettings = AgileDetails; break;
+        default: ResolvedSettings = BalancedDetails; break;
+        }
+    }
+    // V3.25: both runtime and preview consume the same procedural gait clock.
+    // Retain old UPROPERTY names for loading existing AnimBPs, not for execution.
+    ResolvedSettings.AdaptiveFootRelease = false;
+    ResolvedSettings.AdaptiveSwingDuration = false;
+    ResolvedSettings.EmergencyRearRelease = false;
+    ResolvedSettings.AllowClusterOverlap = false;
+    if (Preset == EKMSegmentLegPreset::Heavy)
+    {
+        const float variation = FMath::Clamp(ResolvedSettings.GaitVariation, 0.f, 1.f);
+        ResolvedSettings.HeavyStepVariationStrength *= variation;
+        ResolvedSettings.HeavyTimingVariation *= variation;
+        ResolvedSettings.SegmentPhaseVariation *= variation;
+    }
+    else
+    {
+        // Non-Heavy organic motion uses its original authored variation.
+        ResolvedSettings.OrganicStrength *= FMath::Clamp(ResolvedSettings.GaitVariation, 0.f, 1.f);
     }
 }
 
@@ -222,7 +437,9 @@ void FKMAnimNode_SegmentLeg::Initialize_AnyThread(const FAnimationInitializeCont
     bUsingMeasuredSpeed = false;
     DebugRequestedTravel = DebugAppliedTravel = DebugLiftHeight = DebugIKError = 0.0;
     EffectiveMoveSpeed = 0.f;
-    FootPlants.Reset(); BodyReactions.Reset(); OrganicSteps.Reset();
+    FootPlants.Reset(); BodyReactions.Reset(); OrganicSteps.Reset(); RuntimeSteps.Reset();
+    ParticipationLowSupportTime = 0.0;
+    ResetFootprints(); FootprintTime = 0.0;
     WalkPhase = 0.0;
     GaitClock = 0.0;
     WalkWeight = 0.0;
@@ -270,7 +487,7 @@ void FKMAnimNode_SegmentLeg::PreUpdate(const UAnimInstance* AnimInstance)
         bHasPreviousOwnerPosition = !Position.ContainsNaN();
     }
     else bHasPreviousOwnerPosition = false;
-    if (!World) { SpineGround.Reset(); FootGround.Reset(); return; }
+    if (!World) { SpineGround.Reset(); FootGround.Reset(); FootprintGround.Reset(); return; }
     TraceElapsed += FMath::Max(0.f, World->GetDeltaSeconds());
     const double TraceHz = FMath::Clamp(static_cast<double>(ResolvedSettings.TerrainTraceFrequency), 1.0, 120.0);
     if (TraceElapsed < 1.0 / TraceHz) return;
@@ -324,6 +541,39 @@ void FKMAnimNode_SegmentLeg::PreUpdate(const UAnimInstance* AnimInstance)
     };
     if (ResolvedSettings.EnableSpineGroundAdaptation) Trace(SpineRequests, SpineGround, DrawDebug, true); else SpineGround.Reset();
     if (ResolvedSettings.EnableFootGroundIK) Trace(FootRequests, FootGround, DrawDebug, false); else FootGround.Reset();
+    // Legacy footprint probes remain disabled by ResolveSettings in V3.25.
+    if (IsSharedFootprintsEnabled() == true)
+    {
+        FootprintGround.Init(FGroundSample(), FootprintTracks.Num());
+        for (int32 index = 0; index < FootprintTracks.Num(); ++index)
+        {
+            const FFootprintTrack& track = FootprintTracks[index];
+            if (track.bHasPlan == false || track.bIsPlanRejected == true)
+            {
+                continue;
+            }
+            FGroundSample& sample = FootprintGround[index];
+            sample.Request = track.Plan.Point;
+            const FVector start = sample.Request + FVector::UpVector*FMath::Max(0.f, ResolvedSettings.GroundTraceUp);
+            const FVector end = sample.Request - FVector::UpVector*FMath::Max(0.f, ResolvedSettings.GroundTraceDown);
+            FHitResult hit;
+            if (World->LineTraceSingleByChannel(hit, start, end, ResolvedSettings.GroundTraceChannel, Params)
+                && hit.ImpactNormal.Z >= FMath::Clamp(ResolvedSettings.MinGroundNormalZ, 0.f, 1.f))
+            {
+                sample.bHit = true;
+                sample.Point = hit.ImpactPoint;
+                sample.Normal = hit.ImpactNormal;
+            }
+            if (DrawDebug == true)
+            {
+                DrawDebugPoint(World, sample.Request, 10.f, sample.bHit ? FColor::Magenta : FColor::Red, false, 0.04f);
+            }
+        }
+    }
+    else
+    {
+        FootprintGround.Reset();
+    }
     for (int32 I = 0; I < FootDebugTargets.Num(); ++I)
     {
         if (DrawDebug) DrawDebugPoint(World, FootDebugTargets[I], 8.f, FColor::Cyan, false, 0.04f);
@@ -337,6 +587,7 @@ void FKMAnimNode_SegmentLeg::UpdateInternal(const FAnimationUpdateContext& Conte
     ResolveSettings();
     const double Dt = FMath::Clamp(static_cast<double>(Context.GetDeltaTime()), 0.0, 0.25);
     TerrainDt = Dt;
+    FootprintTime += Dt;
     EffectiveMoveSpeed = EnableTestWalking && FMath::IsFinite(TestVelocity) ? FMath::Max(0.f, TestVelocity) : CachedMoveSpeed;
     const bool bMoving = ResolvedSettings.EnableWalking && EffectiveMoveSpeed >= FMath::Max(0.f, MinWalkSpeed)
         && EffectiveMoveSpeed > UE_SMALL_NUMBER;
@@ -409,9 +660,82 @@ void FKMAnimNode_SegmentLeg::SampleOrganicStep(FOrganicStep& Step, int32 Index) 
     Step.Bend = 1.0+(Random()-0.5)*0.50*Organic;
 }
 
+bool FKMAnimNode_SegmentLeg::IsHeavyCoordinatedTiming() const
+{
+    return Preset == EKMSegmentLegPreset::Heavy
+        && ResolvedSettings.HeavyCoordinatedTiming == true;
+}
+
+double FKMAnimNode_SegmentLeg::GetHeavyStanceGoal() const
+{
+    const double walk = FMath::Clamp(static_cast<double>(ResolvedSettings.HeavyWalkStanceRatio), 0.10, 0.60);
+    // Fast duty tracks the authored walk duty. The old fast-stance field
+    // remains an advanced calibration (0.25 at the original 0.42 walk duty).
+    const double fast = FMath::Clamp(walk*static_cast<double>(ResolvedSettings.HeavyFastStanceRatio)/0.42, 0.10, walk);
+    // At low speed slightly increase support. At reference speed use walk,
+    // then reduce support until twice reference speed. No speed-dependent
+    // retiming of a stance that has already begun.
+    const double slow = FMath::Min(0.60, walk + 0.12);
+    return SmoothedSpeedRatio < 1.0
+        ? FMath::Lerp(slow, walk, FMath::Clamp(SmoothedSpeedRatio, 0.0, 1.0))
+        : FMath::Lerp(walk, fast, FMath::Clamp(SmoothedSpeedRatio - 1.0, 0.0, 1.0));
+}
+
+void FKMAnimNode_SegmentLeg::UpdateHeavyCoordinatedStep(FOrganicStep& step, int32 index, bool bResample) const
+{
+    const FKMSegmentLegRuntime& leg = Legs[index];
+    const double strength = FMath::Clamp(static_cast<double>(ResolvedSettings.HeavyTimingVariation), 0.0, 1.0);
+    const double direction = ResolvedSettings.HeavyTailToHeadWave == true ? 1.0 : -1.0;
+    const double waves = FMath::Clamp(static_cast<double>(ResolvedSettings.BodyWaveCycles), 0.1, 6.0);
+    const double segmentOffset = ResolvedSettings.EnableAlternatingSegmentGait
+        ? static_cast<double>(leg.PairIndex - 1)*FMath::Clamp(static_cast<double>(ResolvedSettings.SegmentPhaseOffset), 0.0, 1.0)
+            + 0.5*FMath::Clamp(static_cast<double>(ResolvedSettings.SegmentPhaseVariation), 0.0, 0.20)
+                *HeavyCycleNoise(leg.PairIndex, 0u, 31u)
+        : leg.BodyDistanceAlpha*waves;
+    const double clock = GaitClock + direction*segmentOffset + (leg.bLeft ? 0.0 : 0.5);
+
+    // Locate the actual cycle between two deterministic jittered boundaries.
+    // Consecutive boundaries differ by 0.918-1.082 master cycles at full
+    // strength; phase never drifts from the wave or snaps at a boundary.
+    int32 cycle = FMath::FloorToInt(clock);
+    if (clock < HeavyCycleBoundary(leg, cycle, strength))
+    {
+        --cycle;
+    }
+    else if (clock >= HeavyCycleBoundary(leg, cycle + 1, strength))
+    {
+        ++cycle;
+    }
+    const double start = HeavyCycleBoundary(leg, cycle, strength);
+    const double end = HeavyCycleBoundary(leg, cycle + 1, strength);
+    const uint32 serial = static_cast<uint32>(cycle);
+    if (bResample == true || step.Serial != serial)
+    {
+        // Preserve the exact last endpoint during normal stepping, even if
+        // a shape setting was edited. Reconstruct it after skips or scrubs.
+        if (bResample == true || step.Serial + 1u != serial)
+        {
+            step.Serial = serial - 1u;
+            SampleOrganicStep(step, index);
+        }
+        step.PreviousStride = step.Stride;
+        step.Serial = serial;
+        SampleOrganicStep(step, index);
+        const double variation = 1.0 + 0.20*strength*HeavyCycleNoise(leg.PairIndex, serial, leg.bLeft ? 4u : 5u);
+        const double stance = FMath::Clamp(GetHeavyStanceGoal()*variation, 0.10, 0.65);
+        step.Swing = 1.0 - stance;
+        // Long swing already gives sparse ground contacts. No forced apex pause.
+        step.HoverFraction = 0.0;
+    }
+    step.Phase = FMath::Clamp((clock - start)/(end - start), 0.0, 1.0 - 1.e-12);
+    step.Rate = 1.0/(end - start);
+    step.PhaseBias = start - static_cast<double>(cycle);
+}
+
 bool FKMAnimNode_SegmentLeg::IsHeavyIndependentTiming() const
 {
     return Preset == EKMSegmentLegPreset::Heavy
+        && IsHeavyCoordinatedTiming() == false
         && ResolvedSettings.HeavyIndependentTiming == true
         && ResolvedSettings.HeavyTimingVariation > 0.f;
 }
@@ -519,24 +843,48 @@ void FKMAnimNode_SegmentLeg::AdvanceHeavyTiming(double advance)
 void FKMAnimNode_SegmentLeg::UpdateOrganicSteps(double advance, bool bFreeze)
 {
     const bool bIndependent = IsHeavyIndependentTiming();
+    const bool bCoordinated = IsHeavyCoordinatedTiming();
     const bool bReset = OrganicSteps.Num() != Legs.Num() || OrganicPreset != Preset
         || bOrganicPreview != EnableTestWalking || bOrganicFrozen != bFreeze
-        || bIsOrganicIndependent != bIndependent;
+        || bIsOrganicIndependent != bIndependent || bIsOrganicCoordinated != bCoordinated;
     if (bReset)
     {
-        const bool bTimingChanged = bIsOrganicIndependent != bIndependent;
+        const bool bTimingChanged = bIsOrganicIndependent != bIndependent || bIsOrganicCoordinated != bCoordinated;
         OrganicSteps.Init(FOrganicStep(), Legs.Num());
         OrganicPreset = Preset;
         bOrganicPreview = EnableTestWalking;
         bOrganicFrozen = bFreeze;
         bIsOrganicIndependent = bIndependent;
-        if (bTimingChanged == true || bIndependent == true)
+        bIsOrganicCoordinated = bCoordinated;
+        if (bTimingChanged == true || bIndependent == true || bCoordinated == true)
         {
+            ResetFootprints();
             // The existing world-space anchors belong to the previous phase
             // mode. Reacquire them once rather than inheriting stale contacts.
             for (FFootPlantState& plant : FootPlants)
             {
                 plant.bValid = false;
+                plant.bIsAnchorLocked = false;
+                plant.bIsLockReleaseActive = false;
+                plant.bIsLanding = false;
+                plant.bHasSwingPlan = false;
+                plant.bHasSwingGround = false;
+                plant.bAdaptiveCycle = false;
+                plant.bIsClusterHolding = false;
+                plant.bIsParticipationResting = false;
+                plant.bIsParticipationWaking = false;
+                plant.bParticipationWakePending = false;
+                plant.bParticipationStartValid = false;
+                plant.RestClusterOffsetBodyLocal = FVector::ZeroVector;
+                plant.ParticipationAge = 0.0;
+                plant.bParticipationHasNominalPhase = false;
+                plant.bParticipationWasNominalSwing = false;
+                plant.bCatchUpCycleValid = false;
+                plant.SwingCatchUpFactor = 1.0;
+                plant.bHasPreviousHip = false;
+                plant.StanceElapsed = 0.0;
+                plant.bNeedsReplant = true;
+                plant.AnchorMissTime = 0.0;
             }
         }
     }
@@ -550,7 +898,11 @@ void FKMAnimNode_SegmentLeg::UpdateOrganicSteps(double advance, bool bFreeze)
         FOrganicStep& step = OrganicSteps[index];
         const FKMSegmentLegRuntime& leg = Legs[index];
         const double nominal = GetLegPhase(leg, ResolvedSettings, WalkPhase);
-        if (bReset || bFreeze)
+        if (bCoordinated == true)
+        {
+            UpdateHeavyCoordinatedStep(step, index, bReset || bFreeze);
+        }
+        else if (bReset || bFreeze)
         {
             step.Serial = 0;
             SampleOrganicStep(step, index);
@@ -589,7 +941,7 @@ void FKMAnimNode_SegmentLeg::UpdateOrganicSteps(double advance, bool bFreeze)
             }
         }
 
-        if (bIndependent == false)
+        if (bIndependent == false && bCoordinated == false)
         {
             step.Phase = nominal;
             step.Swing = GetSwingFraction(ResolvedSettings);
@@ -783,6 +1135,7 @@ void FKMAnimNode_SegmentLeg::InitializeBoneReferences(const FBoneContainer& Requ
     FootHeights.Init(0.0, Legs.Num()); FootHeightValid.Init(0, Legs.Num());
     SpineRequests.Reset(); FootRequests.Reset(); SpineGround.Reset(); FootGround.Reset();
     FootPlants.Reset();
+    ResetFootprints();
     OrganicSteps.Reset();
     HipPositions.SetNum(Legs.Num());
     BodyPositions.SetNum(Legs.Num());
@@ -819,10 +1172,12 @@ void FKMAnimNode_SegmentLeg::EvaluateSkeletalControl_AnyThread(FComponentSpacePo
     {
         SpineRequests.Reset(); FootRequests.Reset();
         FootDebugTargets.Reset(); FootDebugActual.Reset();
-        SpineHeightValid.Reset(); FootHeightValid.Reset(); FootPlants.Reset(); BodyReactions.Reset(); OrganicSteps.Reset();
+        SpineHeightValid.Reset(); FootHeightValid.Reset(); FootPlants.Reset(); BodyReactions.Reset(); OrganicSteps.Reset(); RuntimeSteps.Reset();
+        ResetFootprints();
         ValidSpineHits = ValidFootHits = 0;
         DebugGroundIKFeet = 0;
         DebugGroundIKAlpha = 0.0;
+        DebugPlantedFeet = 0; DebugFootLockReleased = 0; DebugFootLockError = 0.0;
         OutBoneTransforms.Append(RootTransforms);
         return;
     }
@@ -1004,6 +1359,1003 @@ void FKMAnimNode_SegmentLeg::SolveBody(FComponentSpacePoseContext& Output, const
     }
 }
 
+void FKMAnimNode_SegmentLeg::ResetFootprints()
+{
+    FootprintTracks.Reset();
+    FootprintGround.Reset();
+    ClusterReleases.Reset();
+    DebugClusterWaiting = DebugClusterReleased = DebugClusterEmergency = 0;
+    bIsFootprintMeshPositionValid = false;
+    NextFootprintId = 1;
+    DebugSharedPlans = 0;
+    DebugSharedLandings = 0;
+    DebugMaxClusterSpan = 0;
+    DebugFootprintContacts = 0;
+    DebugFootprintHistory = 0;
+    DebugSharedLandingError = 0.0;
+}
+
+bool FKMAnimNode_SegmentLeg::IsSharedFootprintsEnabled() const
+{
+    // V3.25 uses moving procedural endpoints, not fixed footprint contacts.
+    return false;
+}
+
+void FKMAnimNode_SegmentLeg::PrepareFootprintCycles(const FTransform& meshWorld)
+{
+    const FVector position = meshWorld.GetLocation();
+    const double maxJump = FMath::Max(200.0, static_cast<double>(EffectiveMoveSpeed)*TerrainDt*3.0 + 50.0);
+    if (bIsFootprintMeshPositionValid == true
+        && FVector::DistSquared(position, PreviousFootprintMeshPosition) > FMath::Square(maxJump))
+    {
+        ResetFootprints();
+    }
+    PreviousFootprintMeshPosition = position;
+    bIsFootprintMeshPositionValid = true;
+    if (FootprintTracks.Num() != Legs.Num())
+    {
+        FootprintTracks.Init(FFootprintTrack(), Legs.Num());
+        FootprintGround.Reset();
+    }
+    DebugSharedPlans = 0;
+    DebugFootprintHistory = 0;
+    const double ageLimit = FMath::Clamp(static_cast<double>(ResolvedSettings.SharedFootprintMaxAge), 0.1, 4.0);
+    // Release all old contacts before any leg searches, independent of solve order.
+    for (int32 index = 0; index < Legs.Num(); ++index)
+    {
+        FFootprintTrack& track = FootprintTracks[index];
+        if (FootPlants[index].bIsParticipationResting)
+        {
+            track = FFootprintTrack();
+            if (FootprintGround.IsValidIndex(index)) FootprintGround[index] = FGroundSample();
+            continue;
+        }
+        const uint32 cycle = RuntimeSteps[index].Serial;
+        if (track.bIsCycleValid == false || track.Cycle != cycle)
+        {
+            if (track.bHasContact == true && FootprintTime - track.Contact.Time <= ageLimit)
+            {
+                if (track.Released.Num() >= 8)
+                {
+                    track.Released.RemoveAt(0);
+                }
+                track.Released.Add(track.Contact);
+            }
+            track.Cycle = cycle;
+            track.bIsCycleValid = true;
+            track.bHasContact = false;
+            track.bHasPlan = false;
+            track.bIsPlanAccepted = false;
+            track.bIsPlanRejected = false;
+            track.PlanAlpha = 0.0;
+            if (FootprintGround.IsValidIndex(index) == true)
+            {
+                FootprintGround[index] = FGroundSample();
+            }
+        }
+        while (track.Released.Num() > 0 && FootprintTime - track.Released[0].Time > ageLimit)
+        {
+            track.Released.RemoveAt(0);
+        }
+        DebugFootprintHistory += track.Released.Num();
+    }
+}
+
+bool FKMAnimNode_SegmentLeg::IsClusterLandingClear(int32 index, const FFootprint& plan,
+    double minDistance, bool bCheckReservations) const
+{
+    const double gapSq = FMath::Square(FMath::Max(0.5, minDistance));
+    for (int32 other = 0; other < Legs.Num(); ++other)
+    {
+        if (other == index || Legs[other].bLeft != Legs[index].bLeft) continue;
+        const FFootPlantState& plant = FootPlants[other];
+        const FFootprintTrack& track = FootprintTracks[other];
+        // Include unfinished landings; they are already committed endpoints.
+        if (plant.bIsAnchorLocked || plant.bIsLanding)
+        {
+            const FVector point = plant.bIsAnchorLocked ? plant.Anchor : plant.LandingEndWorld;
+            if (FVector::DistSquared2D(point, plan.Point) < gapSq) return false;
+            if (ResolvedSettings.AllowClusterOverlap == false && track.bHasContact
+                && track.Contact.ClusterId == plan.ClusterId) return false;
+        }
+        if (bCheckReservations && track.bHasPlan && track.bIsPlanRejected == false
+            && FVector::DistSquared2D(track.Plan.Point, plan.Point) < gapSq) return false;
+    }
+    return true;
+}
+
+bool FKMAnimNode_SegmentLeg::FindSharedFootprint(int32 index, const FTransform& meshWorld, const FVector& predictedHip,
+    const FVector& predictedLanding, const FVector& forward, const FVector& lateral, double restWidth,
+    double reach, double secondsUntilLanding, FFootprint& result) const
+{
+    const FKMSegmentLegRuntime& leg = Legs[index];
+    const FFootprintTrack& own = FootprintTracks[index];
+    const double probability = FMath::Clamp(static_cast<double>(ResolvedSettings.FootprintReuseProbability), 0.0, 1.0);
+    if (probability <= 0.0 || (0.5 + 0.5*HeavyCycleNoise(leg.PairIndex, own.Cycle, leg.bLeft ? 32u : 33u)) >= probability)
+        return false;
+    const int32 maxCount = FMath::Clamp(ResolvedSettings.SharedFootprintLegCount, 2, 6);
+    if (maxCount == 2 && ResolvedSettings.AllowClusterOverlap == false)
+    {
+        const int32 front = Legs[index].Neighbors[0];
+        if (FootprintTracks.IsValidIndex(front) == false || reach <= UE_SMALL_NUMBER
+            || FootPlants[front].bIsParticipationResting)
+        {
+            return false;
+        }
+        const FFootprintTrack& track = FootprintTracks[index];
+        const double radius = reach*FMath::Clamp(static_cast<double>(ResolvedSettings.SharedFootprintSearchRatio), 0.1, 1.5);
+        const double ageLimit = FMath::Clamp(static_cast<double>(ResolvedSettings.SharedFootprintMaxAge), 0.1, 4.0);
+        const FVector predictedHipCS = meshWorld.InverseTransformPosition(predictedHip);
+        const FVector predictedLandingCS = meshWorld.InverseTransformPosition(predictedLanding);
+        double best = TNumericLimits<double>::Max();
+        bool bFound = false;
+        const FFootprintTrack& source = FootprintTracks[front];
+        // Tail-to-head swing timing often means the foreleg is just about to
+        // release when the follower starts its swing. Reserve its confirmed
+        // contact too, but only if its scheduled release precedes our landing.
+        // Occupancy is checked again at the actual touchdown.
+        const FOrganicStep& frontStep = RuntimeSteps[front];
+        const double releaseSeconds = (1.0 - frontStep.Phase)
+            / FMath::Max(0.01, EffectiveWalkFrequency*frontStep.Rate);
+        const bool bCanReserveContact = source.bHasContact == true && frontStep.Phase >= frontStep.Swing
+            && FootPlants[front].bAdaptiveCycle == false && releaseSeconds < secondsUntilLanding;
+        for (int32 i = source.Released.Num() - 1 + (bCanReserveContact ? 1 : 0); i >= 0; --i)
+        {
+            const bool bCurrentContact = i == source.Released.Num();
+            const FFootprint& candidate = bCurrentContact ? source.Contact : source.Released[i];
+            if (candidate.Id <= track.LastUsedSource || FootprintTime - candidate.Time > ageLimit)
+            {
+                continue;
+            }
+            const FVector point = meshWorld.InverseTransformPosition(candidate.Point);
+            const FVector offset = point - predictedHipCS;
+            // Same-side, reachable, and no excessive backwards reach or lateral drift.
+            if (offset.SizeSquared() > FMath::Square(reach*0.96)
+                || FVector::DotProduct(offset, forward) < -reach*0.20
+                || FVector::DotProduct(offset, lateral) < restWidth*0.25
+                || FVector::DistSquared2D(point, predictedLandingCS) > FMath::Square(radius))
+            {
+                continue;
+            }
+            // Do not reuse a contact still occupied by the leading leg. This is
+            // checked again before touchdown, against the previous solved anchor.
+            const FFootPlantState& frontPlant = FootPlants[front];
+            if (bCurrentContact == false && frontPlant.bIsAnchorLocked == true && frontPlant.bSwing == false
+                && FVector::DistSquared2D(meshWorld.InverseTransformPosition(frontPlant.Anchor), point) < FMath::Square(reach*0.10))
+            {
+                continue;
+            }
+            const double score = FVector::DistSquared(point, predictedLandingCS);
+            if (score < best)
+            {
+                best = score;
+                result = candidate;
+                bFound = true;
+            }
+        }
+        return bFound;
+    }
+    if (reach <= UE_SMALL_NUMBER) return false;
+    const double radius = reach*FMath::Clamp(static_cast<double>(ResolvedSettings.SharedFootprintSearchRatio), 0.1, 1.5);
+    const double ageLimit = FMath::Clamp(static_cast<double>(ResolvedSettings.SharedFootprintMaxAge), 0.1, 4.0);
+    const double clusterRadius = FMath::Clamp(static_cast<double>(ResolvedSettings.FootprintClusterRadius), 0.0, 50.0);
+    const FVector hipCS = meshWorld.InverseTransformPosition(predictedHip);
+    const FVector landingCS = meshWorld.InverseTransformPosition(predictedLanding);
+    double best = TNumericLimits<double>::Max();
+    bool bFound = false;
+    for (int32 front = leg.Neighbors[0], visited = 0;
+        Legs.IsValidIndex(front) && visited < maxCount - 1;
+        front = Legs[front].Neighbors[0], ++visited)
+    {
+        const FKMSegmentLegRuntime& sourceLeg = Legs[front];
+        const int32 pairDistance = leg.PairIndex - sourceLeg.PairIndex;
+        if (sourceLeg.bLeft != leg.bLeft || pairDistance <= 0 || pairDistance >= maxCount
+            || FootPlants[front].bIsParticipationResting) continue;
+        const FFootprintTrack& source = FootprintTracks[front];
+        const FOrganicStep& frontStep = RuntimeSteps[front];
+        const double releaseSeconds = (1.0 - frontStep.Phase)/FMath::Max(0.01, EffectiveWalkFrequency*frontStep.Rate);
+        const bool bCurrent = source.bHasContact && (ResolvedSettings.AllowClusterOverlap
+            || (frontStep.Phase >= frontStep.Swing && FootPlants[front].bAdaptiveCycle == false && releaseSeconds < secondsUntilLanding));
+        for (int32 n = source.Released.Num() - 1 + (bCurrent ? 1 : 0); n >= 0; --n)
+        {
+            const FFootprint& candidate = n == source.Released.Num() ? source.Contact : source.Released[n];
+            const int32 depth = leg.PairIndex - candidate.OriginPair;
+            if (candidate.ClusterId == 0 || candidate.ClusterId <= own.LastUsedCluster
+                || depth <= 0 || depth >= FMath::Min(maxCount, candidate.ClusterSize)
+                || FootprintTime - candidate.ClusterTime > ageLimit || FootprintTime - candidate.Time > ageLimit)
+                continue;
+            const FClusterReleaseState* gate = ClusterReleases.Find(candidate.ClusterId);
+            if (gate != nullptr && gate->ReleaseTime >= 0.0)
+                continue;
+            FFootprint plan = candidate;
+            // Slots are anchored to the original world-space center, never to
+            // a follower's shifted point; this prevents accumulated drift.
+            const double slot = ResolvedSettings.AllowClusterOverlap
+                ? clusterRadius*static_cast<double>(depth)/FMath::Max(1, candidate.ClusterSize - 1) : 0.0;
+            plan.Point = candidate.ClusterCenter - candidate.ClusterForward*slot;
+            const FVector pointCS = meshWorld.InverseTransformPosition(plan.Point);
+            const FVector offset = pointCS - hipCS;
+            if (offset.SizeSquared() > FMath::Square(reach*0.96)
+                || FVector::DotProduct(offset, forward) < -reach*0.20
+                || FVector::DotProduct(offset, lateral) < restWidth*0.25
+                || FVector::DistSquared2D(pointCS, landingCS) > FMath::Square(radius))
+                continue;
+            // During planning a current contact can release before touchdown;
+            // all actual reserved and planted endpoints are checked again.
+            if (ResolvedSettings.AllowClusterOverlap && IsClusterLandingClear(index, plan, 1.0, true) == false)
+                continue;
+            if (ResolvedSettings.AllowClusterOverlap == false)
+            {
+                bool bAlreadyReserved = false;
+                for (int32 other = 0; other < FootprintTracks.Num(); ++other)
+                {
+                    const FFootprintTrack& reservation = FootprintTracks[other];
+                    if (other != index && Legs[other].bLeft == leg.bLeft
+                        && reservation.bHasPlan && reservation.bIsPlanRejected == false
+                        && reservation.Plan.ClusterId == plan.ClusterId)
+                    {
+                        bAlreadyReserved = true;
+                        break;
+                    }
+                }
+                if (bAlreadyReserved) continue;
+            }
+            const double score = FVector::DistSquared(pointCS, landingCS)
+                / (1.0 + 0.12*static_cast<double>(depth - 1));
+            if (score < best)
+            {
+                best = score;
+                result = plan;
+                bFound = true;
+            }
+        }
+    }
+    return bFound;
+}
+
+bool FKMAnimNode_SegmentLeg::IsDynamicParticipationEnabled() const
+{
+    // This is a gait policy, not a shared world-space IK destination.
+    // It also operates in virtual-speed preview and with Foot Lock disabled.
+    return IsHeavyCoordinatedTiming() && ResolvedSettings.EnableSharedFootprints
+        && ResolvedSettings.EnableWalking && ResolvedSettings.LegParticipationRatio < 0.999f;
+}
+
+void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
+{
+    const int32 count = Legs.Num();
+    const double dt = FMath::Clamp(TerrainDt, 0.0, 0.25);
+    const bool bDynamic = IsDynamicParticipationEnabled();
+    const double ratio = FMath::Clamp(static_cast<double>(ResolvedSettings.LegParticipationRatio), bDynamic ? 0.16 : 0.4, 1.0);
+    const bool bEnabled = IsHeavyCoordinatedTiming() && ResolvedSettings.EnableWalking
+        && EffectiveMoveSpeed >= MinWalkSpeed && WalkWeight > 0.5
+        && (EnableTestWalking == false || FreezeWalkingPhase == false)
+        && OrganicSteps.Num() == count;
+    const int32 desired = bEnabled
+        ? FMath::Clamp(FMath::RoundToInt(static_cast<double>(count)*ratio), FMath::Min(3, count), count) : count;
+    DebugParticipationTarget = desired;
+    int32 activeCount = 0;
+    int32 wakingCount = 0;
+    int32 activeSide[2] = {0, 0};
+    int32 totalSide[2] = {0, 0};
+
+    for (int32 index = 0; index < count; ++index)
+    {
+        FFootPlantState& plant = FootPlants[index];
+        const int32 side = Legs[index].bLeft ? 0 : 1;
+        ++totalSide[side];
+        plant.ParticipationAge = FMath::Min(60.0, plant.ParticipationAge + dt);
+        if (plant.bIsParticipationWaking && plant.ParticipationAge >= plant.ParticipationWakeDuration)
+        {
+            plant.bIsParticipationWaking = false;
+            plant.bParticipationStartValid = false;
+            plant.ParticipationAge = 0.0;
+        }
+        if (plant.bIsParticipationResting == false)
+        {
+            ++activeCount;
+            ++activeSide[side];
+            if (plant.bIsParticipationWaking) ++wakingCount;
+        }
+    }
+
+    auto Wake = [&](int32 index)
+    {
+        FFootPlantState& plant = FootPlants[index];
+        plant.bIsParticipationResting = false;
+        plant.bIsParticipationWaking = plant.bParticipationStartValid;
+        plant.ParticipationAge = 0.0;
+        plant.ParticipationWakeDuration = FMath::Clamp(0.45/FMath::Max(0.1, EffectiveWalkFrequency), 0.10, 0.24);
+        ++activeCount;
+        ++activeSide[Legs[index].bLeft ? 0 : 1];
+        if (plant.bIsParticipationWaking) ++wakingCount;
+    };
+    auto IsCompressed = [&](int32 index)
+    {
+        const FKMSegmentLegRuntime& leg = Legs[index];
+        for (int32 slot = 0; slot < 2; ++slot)
+        {
+            const int32 neighbor = leg.Neighbors[slot];
+            if (HipPositions.IsValidIndex(neighbor) && HipPositions.IsValidIndex(index)
+                && leg.RefGap[slot] > UE_SMALL_NUMBER
+                && FVector::Dist(HipPositions[index], HipPositions[neighbor]) < leg.RefGap[slot]*0.72)
+                return true;
+        }
+        return false;
+    };
+    auto IsTouchdown = [&](int32 index)
+    {
+        const FFootPlantState& plant = FootPlants[index];
+        if (OrganicSteps.IsValidIndex(index) == false || plant.bParticipationHasNominalPhase == false)
+            return false;
+        const FOrganicStep& step = OrganicSteps[index];
+        // Only the first evaluated stance frame after a nominal swing.
+        return plant.bParticipationWasNominalSwing && step.Phase >= step.Swing;
+    };
+
+    DebugFootprintGroups = DebugGroupWaiting = DebugGroupHandoffs = 0;
+    if (bEnabled && bDynamic && desired < count)
+    {
+        // No fixed groups, slots, waiting for an anchor, or phase overrides.
+        // Rest is a pose, not a load-bearing world contact. The ratio is a
+        // soft population target; a handoff may briefly exceed that target.
+        const double cycleTime = 1.0/FMath::Max(0.1, EffectiveWalkFrequency);
+        const bool bNeedsGround = ResolvedSettings.EnableFootGroundIK && EnableTestWalking == false;
+        auto IsResting = [&](int32 index)
+        {
+            return FootPlants.IsValidIndex(index) && FootPlants[index].bIsParticipationResting;
+        };
+        auto IsSupporting = [&](int32 index)
+        {
+            if (FootPlants.IsValidIndex(index) == false) return false;
+            const FFootPlantState& plant = FootPlants[index];
+            const FOrganicStep& step = OrganicSteps[index];
+            return plant.bIsParticipationResting == false && plant.bIsParticipationWaking == false
+                && step.Phase >= step.Swing && (bNeedsGround == false || plant.bGroundReachable);
+        };
+        auto StanceProgress = [&](int32 index)
+        {
+            const FOrganicStep& step = OrganicSteps[index];
+            return FMath::Clamp((step.Phase-step.Swing)/FMath::Max(0.01, 1.0-step.Swing), 0.0, 1.0);
+        };
+        auto CanStartSwing = [&](int32 index)
+        {
+            const FOrganicStep& step = OrganicSteps[index];
+            const FFootPlantState& plant = FootPlants[index];
+            // Resume only near nominal toe-off, never midway through swing.
+            return step.Phase >= FMath::Max(0.93, step.Swing)
+                || (step.Phase < step.Swing && ((plant.bParticipationHasNominalPhase
+                    && plant.bParticipationWasNominalSwing == false) || step.Phase <= step.Swing*0.12));
+        };
+        auto ContactProximity = [&](int32 index, int32 other)
+        {
+            if (FootPlants.IsValidIndex(other) == false) return 0.0;
+            const FFootPlantState& a = FootPlants[index];
+            const FFootPlantState& b = FootPlants[other];
+            if (a.bHasActualFoot == false || b.bHasActualFoot == false
+                || (bNeedsGround && (a.bGroundReachable == false || b.bGroundReachable == false))) return 0.0;
+            const double gap = FMath::Max(a.ParticipationHipGapWorld, b.ParticipationHipGapWorld);
+            if (gap <= UE_SMALL_NUMBER) return 0.0;
+            const double distance = FVector::Dist(a.LastActualFootWorld, b.LastActualFootWorld);
+            return 1.0 - FMath::SmoothStep(gap*0.10, gap*0.80, distance);
+        };
+
+        // Pick a locally useful resting leg at its own toe-off. Actual
+        // neighboring contact, age, bend compression and side load are
+        // priorities, not per-frame random movement.
+        int32 wakeIndex = INDEX_NONE;
+        double wakeScore = -TNumericLimits<double>::Max();
+        for (int32 index = 0; index < count; ++index)
+        {
+            const FFootPlantState& plant = FootPlants[index];
+            const FKMSegmentLegRuntime& leg = Legs[index];
+            if (plant.bIsParticipationResting == false || CanStartSwing(index) == false
+                || plant.ParticipationAge < FMath::Clamp(cycleTime*0.30, 0.06, 0.20)) continue;
+            const int32 side = leg.bLeft ? 0 : 1;
+            const int32 front = leg.Neighbors[0], rear = leg.Neighbors[1];
+            const bool bGroundLost = bNeedsGround && plant.bGroundReachable == false;
+            const bool bTurn = IsCompressed(index);
+            const bool bHandoff = (IsSupporting(front) && StanceProgress(front) > 0.45)
+                || (IsSupporting(rear) && StanceProgress(rear) > 0.45);
+            const double ageCycles = plant.ParticipationAge/FMath::Max(0.02, cycleTime);
+            const double ageGoal = FMath::Lerp(1.0, 2.0, 0.5 + 0.5*HeavyCycleNoise(
+                leg.PairIndex, OrganicSteps[index].Serial, leg.bLeft ? 50u : 51u));
+            const bool bUnderBudget = activeCount < desired;
+            const bool bRotate = activeCount == desired && wakingCount == 0
+                && ((bHandoff && ageCycles >= 0.65) || ageCycles >= ageGoal);
+            if (bUnderBudget == false && bRotate == false && bGroundLost == false && bTurn == false) continue;
+            const double sideDeficit = ratio - static_cast<double>(activeSide[side])/FMath::Max(1, totalSide[side]);
+            const double proximity = FMath::Max(ContactProximity(index, front), ContactProximity(index, rear));
+            const double score = ageCycles + 2.0*sideDeficit + (bHandoff ? 0.8 : 0.0)
+                + 0.45*proximity + (IsResting(front) && IsResting(rear) ? 0.5 : 0.0)
+                + (bGroundLost ? 5.0 : 0.0) + (bTurn ? 2.0 : 0.0);
+            if (score > wakeScore)
+            {
+                wakeScore = score;
+                wakeIndex = index;
+            }
+        }
+        if (wakeIndex != INDEX_NONE)
+        {
+            Wake(wakeIndex);
+            FootPlants[wakeIndex].ParticipationWakeDuration = FMath::Clamp(cycleTime*0.20, 0.035, 0.12);
+            ++DebugGroupHandoffs;
+        }
+
+        // Retire during load/push, not necessarily at touchdown. Capture
+        // whichever contact pose the normal gait is currently producing.
+        // Nearby same-side legs can naturally keep different stance angles.
+        if (activeCount > desired)
+        {
+            int32 restIndex = INDEX_NONE;
+            double restScore = -TNumericLimits<double>::Max();
+            for (int32 index = 0; index < count; ++index)
+            {
+                const FFootPlantState& plant = FootPlants[index];
+                const FKMSegmentLegRuntime& leg = Legs[index];
+                const int32 side = leg.bLeft ? 0 : 1;
+                if (plant.bIsParticipationResting || plant.bIsParticipationWaking
+                    || plant.ParticipationAge < FMath::Clamp(cycleTime*0.40, 0.08, 0.25)
+                    || OrganicSteps[index].Phase < OrganicSteps[index].Swing
+                    || (bNeedsGround && plant.bGroundReachable == false)
+                    || activeSide[side] <= 1 || IsCompressed(index)) continue;
+                const double progress = StanceProgress(index);
+                if (progress < 0.24 || progress > 0.87) continue;
+                const int32 front = leg.Neighbors[0], rear = leg.Neighbors[1];
+                // Limit very long inactive chains, but do not partition the
+                // body. The bound scales with the requested participation.
+                int32 run = 1;
+                for (int32 slot = 0; slot < 2; ++slot)
+                {
+                    for (int32 other = leg.Neighbors[slot]; IsResting(other) && run <= count;
+                        other = Legs[other].Neighbors[slot]) ++run;
+                }
+                const int32 maxRun = FMath::Clamp(FMath::CeilToInt(1.0/ratio), 2, 7);
+                if (run > maxRun) continue;
+                const double proximity = FMath::Max(ContactProximity(index, front), ContactProximity(index, rear));
+                const double phaseGoal = FMath::Lerp(0.43, 0.73, 0.5 + 0.5*HeavyCycleNoise(
+                    leg.PairIndex, OrganicSteps[index].Serial, leg.bLeft ? 52u : 53u));
+                const double sideLoad = static_cast<double>(activeSide[side])/FMath::Max(1, totalSide[side]);
+                const double score = plant.ParticipationAge/FMath::Max(0.02, cycleTime)
+                    + 1.3*proximity + 0.55*sideLoad - FMath::Abs(progress-phaseGoal)
+                    + (IsSupporting(front) || IsSupporting(rear) ? 0.35 : 0.0)
+                    - (IsResting(leg.Opposite) ? 0.35 : 0.0);
+                if (score > restScore)
+                {
+                    restScore = score;
+                    restIndex = index;
+                }
+            }
+            if (restIndex != INDEX_NONE)
+            {
+                FFootPlantState& plant = FootPlants[restIndex];
+                plant.bIsParticipationResting = true;
+                plant.bIsParticipationWaking = false;
+                plant.bParticipationStartValid = false;
+                plant.ParticipationAge = 0.0;
+                --activeCount;
+                --activeSide[Legs[restIndex].bLeft ? 0 : 1];
+            }
+        }
+        // Count actual neighboring close pairs, not authored groups.
+        for (int32 index = 0; index < count; ++index)
+        {
+            const int32 rear = Legs[index].Neighbors[1];
+            if (ContactProximity(index, rear) > 0.65) ++DebugFootprintGroups;
+        }
+        DebugGroupWaiting = FMath::Max(0, desired-activeCount);
+        DebugParticipationActive = activeCount;
+        DebugParticipationResting = count-activeCount;
+        DebugParticipationWaking = wakingCount;
+        return;
+    }
+
+    if (desired == count)
+    {
+        // Ratio 1, stop, or phase scrub returns every leg to ordinary gait.
+        for (int32 index = 0; index < count; ++index)
+        {
+            if (FootPlants[index].bIsParticipationResting) Wake(index);
+        }
+    }
+    else
+    {
+        int32 wakeIndex = INDEX_NONE;
+        double wakeScore = -1.0;
+        const double rotationTime = FMath::Clamp(3.0/FMath::Max(0.1, EffectiveWalkFrequency), 0.65, 1.50);
+        for (int32 index = 0; index < count; ++index)
+        {
+            const FFootPlantState& plant = FootPlants[index];
+            if (plant.bIsParticipationResting == false) continue;
+            const bool bTurn = IsCompressed(index);
+            const bool bGroundLost = ResolvedSettings.EnableFootGroundIK && EnableTestWalking == false
+                && plant.bGroundReachable == false && plant.ParticipationAge > 0.15;
+            const double ageGoal = rotationTime*(1.0 + 0.18*HeavyCycleNoise(Legs[index].PairIndex,
+                OrganicSteps[index].Serial, Legs[index].bLeft ? 40u : 41u));
+            // Ordinary rotation rejoins at the gait's own touchdown. No
+            // emergency phase change; urgent configuration changes only blend.
+            const bool bRotate = activeCount == desired && wakingCount == 0
+                && plant.ParticipationAge >= ageGoal && IsTouchdown(index);
+            if (activeCount >= desired && bTurn == false && bGroundLost == false && bRotate == false)
+                continue;
+            const double score = plant.ParticipationAge + (bTurn ? 100.0 : 0.0)
+                + (bGroundLost ? 200.0 : 0.0);
+            if (score > wakeScore)
+            {
+                wakeScore = score;
+                wakeIndex = index;
+            }
+        }
+        if (wakeIndex != INDEX_NONE)
+        {
+            Wake(wakeIndex);
+        }
+        else if (activeCount > desired)
+        {
+            int32 restIndex = INDEX_NONE;
+            double restScore = -1.0;
+            for (int32 index = 0; index < count; ++index)
+            {
+                const FFootPlantState& plant = FootPlants[index];
+                const FKMSegmentLegRuntime& leg = Legs[index];
+                const int32 side = leg.bLeft ? 0 : 1;
+                if (plant.bIsParticipationResting || plant.bIsParticipationWaking
+                    || plant.ParticipationAge < 0.22 || IsTouchdown(index) == false
+                    || activeSide[side] <= FMath::Min(2, totalSide[side]) || IsCompressed(index))
+                    continue;
+                // Keep walking legs distributed and never rest both sides of
+                // a segment when a majority are meant to remain active.
+                const int32 front = leg.Neighbors[0], rear = leg.Neighbors[1];
+                auto IsResting = [&](int32 other)
+                {
+                    return FootPlants.IsValidIndex(other) && FootPlants[other].bIsParticipationResting;
+                };
+                if ((IsResting(front) && IsResting(rear))
+                    || (IsResting(front) && IsResting(Legs[front].Neighbors[0]))
+                    || (IsResting(rear) && IsResting(Legs[rear].Neighbors[1]))
+                    || (ratio >= 0.5 && IsResting(leg.Opposite)))
+                    continue;
+                const double sideBias = static_cast<double>(activeSide[side])/FMath::Max(1, totalSide[side]);
+                const double score = plant.ParticipationAge + 0.5*sideBias
+                    + 0.12*(1.0 + HeavyCycleNoise(leg.PairIndex, OrganicSteps[index].Serial, leg.bLeft ? 42u : 43u));
+                if (score > restScore)
+                {
+                    restScore = score;
+                    restIndex = index;
+                }
+            }
+            if (restIndex != INDEX_NONE)
+            {
+                FFootPlantState& plant = FootPlants[restIndex];
+                plant.bIsParticipationResting = true;
+                plant.bIsParticipationWaking = false;
+                // The solver will capture the current *landed* procedural
+                // target, then reject the reservation if there is no ground.
+                plant.bParticipationStartValid = false;
+                plant.ParticipationAge = 0.0;
+                --activeCount;
+            }
+        }
+    }
+    DebugParticipationActive = activeCount;
+    DebugParticipationResting = count - activeCount;
+    DebugParticipationWaking = wakingCount;
+}
+
+void FKMAnimNode_SegmentLeg::UpdateAdaptiveSteps(const FTransform& meshWorld)
+{
+    // Last evaluated phase is essential: once the nominal clock wraps,
+    // its new serial must not invalidate a still-held world-space contact.
+    const TArray<FOrganicStep> previousSteps = RuntimeSteps;
+    RuntimeSteps = OrganicSteps;
+    DebugClusterWaiting = DebugClusterReleased = DebugClusterEmergency = 0;
+    DebugAdaptiveReleased = DebugAdaptiveEmergency = DebugAdaptiveDeferred = DebugAdaptiveActive = 0;
+    DebugMaxStanceReach = 0.0;
+    DebugMaxRearLag = 0.0;
+    DebugRearReleased = DebugCatchUpSwings = 0;
+    const double dt = FMath::Clamp(TerrainDt, 0.0, 0.25);
+    const bool bEnabled = IsHeavyCoordinatedTiming() && ResolvedSettings.AdaptiveFootRelease
+        && ResolvedSettings.EnableFootGroundIK && EnableTestWalking == false
+        && ResolvedSettings.EnableWalking && EffectiveMoveSpeed >= MinWalkSpeed
+        && RuntimeSteps.Num() == Legs.Num();
+    const double minimumStance = FMath::Clamp(static_cast<double>(ResolvedSettings.MinimumStanceTime), 0.0, 0.30);
+    const double threshold = FMath::Clamp(static_cast<double>(ResolvedSettings.ReleaseReachRatio), 0.65, 0.98);
+    const double prediction = FMath::Clamp(static_cast<double>(ResolvedSettings.ReleasePredictionTime), 0.0, 0.12);
+    const double rearLimit = FMath::Clamp(static_cast<double>(ResolvedSettings.MaxRearLagRatio), 0.10, 0.80);
+    const double catchUpMax = FMath::Clamp(static_cast<double>(ResolvedSettings.RecoveryCatchUpSpeed), 1.0, 3.0);
+
+    const bool bClusterSync = bEnabled && IsSharedFootprintsEnabled()
+        && ResolvedSettings.AllowClusterOverlap && FootprintTracks.Num() == Legs.Num()
+        && previousSteps.Num() == Legs.Num() && WalkWeight > 0.5;
+    if (bClusterSync == false)
+    {
+        ClusterReleases.Reset();
+    }
+    else
+    {
+        for (auto it = ClusterReleases.CreateIterator(); it; ++it)
+        {
+            if (FootprintTime - it.Value().LastSeenTime > 4.0) it.RemoveCurrent();
+        }
+    }
+
+    struct FCandidate
+    {
+        int32 Index = INDEX_NONE;
+        double Urgency = 0.0;
+        bool bUrgent = false;
+        bool bRear = false;
+    };
+    TArray<FCandidate> candidates;
+    TArray<uint8> supports;
+    supports.SetNumZeroed(Legs.Num());
+    int32 supportCount = 0;
+
+    auto ApplyOverride = [&](int32 index)
+    {
+        FFootPlantState& plant = FootPlants[index];
+        FOrganicStep& step = RuntimeSteps[index];
+        step.Serial = plant.AdaptiveSerial;
+        SampleOrganicStep(step, index);
+        step.PreviousStride = plant.AdaptivePreviousStride;
+        step.Swing = plant.AdaptiveSwing;
+        step.Phase = plant.AdaptivePhase;
+        step.Rate = step.Phase < step.Swing ? plant.AdaptiveSwingRate : plant.AdaptiveRate;
+        step.HoverFraction = 0.0;
+    };
+    auto ChooseSwingRate = [&](double baseRate, double swing, double factor)
+    {
+        // Preserve a usable airborne interval even at the maximum cadence.
+        const double maxRate = swing / FMath::Max(1.e-6, EffectiveWalkFrequency*0.055);
+        return ResolvedSettings.AdaptiveSwingDuration
+            ? FMath::Max(baseRate, FMath::Min(baseRate*factor, maxRate)) : baseRate;
+    };
+    auto StartOverride = [&](int32 index, uint32 serial)
+    {
+        FFootPlantState& plant = FootPlants[index];
+        const FOrganicStep& step = RuntimeSteps[index];
+        const double oldT = FMath::Clamp((step.Phase - step.Swing)/FMath::Max(0.01, 1.0 - step.Swing), 0.0, 1.0);
+        // Preserve the previous stance's FK seed at the early release point.
+        plant.AdaptiveStartSweep = (1.0 - 2.0*oldT)*step.Stride;
+        plant.AdaptiveStartPush = SmoothRange(0.45, 1.0, oldT);
+        plant.AdaptivePreviousStride = step.Stride;
+        plant.AdaptiveSerial = serial;
+        plant.AdaptivePhase = 0.0;
+        plant.AdaptiveSwing = step.Swing;
+        plant.AdaptiveRate = step.Rate;
+        plant.SwingCatchUpFactor = RearRecoveryFactor(plant.RearLagRatio, rearLimit, catchUpMax);
+        plant.AdaptiveSwingRate = ChooseSwingRate(plant.AdaptiveRate, plant.AdaptiveSwing, plant.SwingCatchUpFactor);
+        plant.bCatchUpCycleValid = true;
+        plant.CatchUpSerial = serial;
+        plant.SwingForwardProgress = 0.0;
+        plant.AdaptiveStanceAge = 0.0;
+        plant.bAdaptiveCycle = true;
+        plant.bHasSwingPlan = false;
+        plant.bHasSwingGround = false;
+        plant.StanceElapsed = 0.0;
+        ApplyOverride(index);
+    };
+
+    for (int32 index = 0; index < Legs.Num(); ++index)
+    {
+        FFootPlantState& plant = FootPlants[index];
+        const FVector hipWorld = meshWorld.TransformPosition(HipPositions[index]);
+        FVector hipVelocity = FVector::ZeroVector;
+        if (plant.bHasPreviousHip && dt > UE_SMALL_NUMBER)
+        {
+            hipVelocity = (hipWorld - plant.PreviousHipWorld)/dt;
+            // A teleport is not a gait velocity. Still allow the physical
+            // overreach check below to release an impossible contact.
+            const double maxSpeed = FMath::Max(300.0, static_cast<double>(EffectiveMoveSpeed)*3.0);
+            hipVelocity = hipVelocity.GetClampedToMaxSize(maxSpeed);
+        }
+        // First-order estimate of the current reacted hip using the previous
+        // bob/roll displacement. Reach belongs to component geometry.
+        const FVector reactedHipWorld = hipWorld + plant.PreviousHipReaction;
+        plant.PreviousHipWorld = hipWorld;
+        plant.bHasPreviousHip = true;
+        plant.StanceElapsed = plant.bIsAnchorLocked ? plant.StanceElapsed + dt : 0.0;
+
+        if (plant.bIsParticipationResting)
+        {
+            if (previousSteps.IsValidIndex(index)) RuntimeSteps[index] = previousSteps[index];
+            plant.bAdaptiveCycle = false;
+            plant.bIsClusterHolding = false;
+            plant.bCatchUpCycleValid = false;
+            plant.SwingCatchUpFactor = 1.0;
+            plant.RearLagRatio = 0.0;
+            continue;
+        }
+        if (bEnabled == false)
+        {
+            plant.bAdaptiveCycle = false;
+            plant.bIsClusterHolding = false;
+            plant.bParticipationWakePending = false;
+            plant.bCatchUpCycleValid = false;
+            plant.SwingCatchUpFactor = 1.0;
+            plant.RearLagRatio = 0.0;
+            plant.RecoveryTravelDirectionCS = FVector::ZeroVector;
+            plant.RecoveryLocalSpeed = 0.0;
+            continue;
+        }
+
+        // Use measured per-segment travel, not an assumed skeleton axis.
+        // Project out vertical wave/bob motion; a local tangent is the fallback
+        // for the first frame or a temporarily stationary segment.
+        const FVector up = meshWorld.InverseTransformVectorNoScale(FVector::UpVector).GetSafeNormal();
+        const FVector motionCS = meshWorld.InverseTransformVector(hipVelocity);
+        FVector tangent = FVector::ZeroVector;
+        const FKMSegmentLegRuntime& leg = Legs[index];
+        if (BodyPositions.IsValidIndex(leg.Neighbors[0]))
+            tangent += BodyPositions[leg.Neighbors[0]] - BodyPositions[index];
+        if (BodyPositions.IsValidIndex(leg.Neighbors[1]))
+            tangent += BodyPositions[index] - BodyPositions[leg.Neighbors[1]];
+        const FVector travelDir = SafePlaneDirection(motionCS, up, tangent);
+        plant.RecoveryTravelDirectionCS = travelDir;
+        plant.RecoveryLocalSpeed = FMath::Max(0.0, FVector::DotProduct(motionCS, travelDir));
+        const FVector currentHip = meshWorld.InverseTransformPosition(reactedHipWorld);
+        const FVector predictedHip = meshWorld.InverseTransformPosition(reactedHipWorld + hipVelocity*prediction);
+        const FVector foot = meshWorld.InverseTransformPosition(plant.bIsAnchorLocked ? plant.Anchor : plant.LastActualFootWorld);
+        const bool bHasReachData = plant.bHasActualFoot && plant.LastPhysicalReach > UE_SMALL_NUMBER;
+        plant.RearLagRatio = bHasReachData
+            ? FVector::DotProduct(currentHip - foot, travelDir)/plant.LastPhysicalReach : 0.0;
+        const double predictedRear = bHasReachData
+            ? FVector::DotProduct(predictedHip - foot, travelDir)/plant.LastPhysicalReach : 0.0;
+        DebugMaxRearLag = FMath::Max(DebugMaxRearLag, plant.RearLagRatio);
+
+        const FOrganicStep& nominal = OrganicSteps[index];
+        if (plant.bParticipationWakePending)
+        {
+            plant.bParticipationWakePending = false;
+            // Start a full recovery from the actual airborne endpoint.
+            // A sleeping leg may have missed several master cycles, so use
+            // the current serial rather than replaying every missed swing.
+            uint32 serial = nominal.Serial;
+            if (previousSteps.IsValidIndex(index)
+                && static_cast<int32>(serial - previousSteps[index].Serial) <= 0)
+                serial = previousSteps[index].Serial + 1u;
+            StartOverride(index, serial);
+            continue;
+        }
+
+        // Inspect the last confirmed stance before the nominal clock is
+        // allowed to enter swing. Use the same geometric emergency rules as
+        // V3.22; a cluster must never force a foot beyond its reach.
+        bool bHandledCluster = false;
+        if (bClusterSync && bHasReachData && plant.bIsAnchorLocked
+            && previousSteps[index].Phase >= previousSteps[index].Swing)
+        {
+            const FFootprintTrack& track = FootprintTracks[index];
+            const FFootprint& contact = track.Contact;
+            if (track.bHasContact && contact.ClusterId != 0 && contact.ClusterSize > 1
+                && previousSteps[index].Serial == track.Cycle)
+            {
+                int32 expected = 0;
+                int32 confirmed = 0;
+                const int32 firstPair = contact.OriginPair;
+                const int32 span = FMath::Min(contact.ClusterSize, FMath::Clamp(ResolvedSettings.SharedFootprintLegCount, 2, 6));
+                for (int32 other = 0; other < Legs.Num(); ++other)
+                {
+                    const FKMSegmentLegRuntime& member = Legs[other];
+                    if (member.bLeft != leg.bLeft || member.PairIndex < contact.OriginPair
+                        || member.PairIndex >= contact.OriginPair + span || FootPlants[other].bIsParticipationResting) continue;
+                    ++expected;
+                    const FFootprintTrack& memberTrack = FootprintTracks[other];
+                    if (memberTrack.bHasContact && memberTrack.Contact.ClusterId == contact.ClusterId
+                        && FootPlants[other].bIsAnchorLocked) ++confirmed;
+                }
+                if (expected >= 2)
+                {
+                    const double currentRatio = FVector::Dist(currentHip, foot)/plant.LastPhysicalReach;
+                    const double predictedRatio = FVector::Dist(predictedHip, foot)/plant.LastPhysicalReach;
+                    const double trendRatio = FVector::Dist(meshWorld.InverseTransformPosition(reactedHipWorld
+                        + hipVelocity*FMath::Max(prediction, dt)), foot)/plant.LastPhysicalReach;
+                    bool bReachUrgent = false, bRearUrgent = false;
+                    const bool bReachRequest = IsAdaptiveReleaseCandidate(currentRatio, predictedRatio, trendRatio, threshold, bReachUrgent);
+                    const bool bRearRequest = IsRearReleaseCandidate(plant.RearLagRatio, predictedRear, rearLimit,
+                        ResolvedSettings.EmergencyRearRelease, bRearUrgent);
+                    const bool bUrgent = bReachUrgent || bRearUrgent;
+                    const bool bClockRequest = static_cast<int32>(nominal.Serial - previousSteps[index].Serial) > 0
+                        && (plant.bAdaptiveCycle == false || plant.StanceElapsed >= minimumStance || plant.AdaptiveStanceAge > 0.35);
+                    const bool bRequested = plant.bIsClusterHolding || bClockRequest || bUrgent
+                        || ((bReachRequest || bRearRequest) && plant.StanceElapsed >= minimumStance);
+                    FClusterReleaseState& gate = ClusterReleases.FindOrAdd(contact.ClusterId);
+                    gate.LastSeenTime = FootprintTime;
+                    // A follower arriving after the old group's release began
+                    // gets its own normal stance, not an instantaneous lift.
+                    const bool bLateContact = gate.ReleaseTime >= 0.0 && contact.Time > gate.ReleaseTime + 1.e-6;
+                    const EClusterReleaseAction action = bLateContact ? EClusterReleaseAction::None
+                        : EvaluateClusterRelease(FootprintTime, gate.FirstRequestTime, gate.ReleaseTime, gate.LastReleaseTime,
+                            bRequested, bUrgent, plant.StanceElapsed >= minimumStance,
+                            confirmed, expected, leg.PairIndex - firstPair, EffectiveWalkFrequency);
+                    if (action == EClusterReleaseAction::Hold)
+                    {
+                        // Keep exactly the previous serial and stance pose.
+                        // PrepareFootprintCycles will preserve its contact.
+                        RuntimeSteps[index] = previousSteps[index];
+                        plant.bIsClusterHolding = true;
+                        supports[index] = 1;
+                        ++supportCount;
+                        ++DebugClusterWaiting;
+                        DebugMaxStanceReach = FMath::Max(DebugMaxStanceReach, currentRatio);
+                        continue;
+                    }
+                    if (action == EClusterReleaseAction::Release)
+                    {
+                        RuntimeSteps[index] = previousSteps[index];
+                        plant.bIsClusterHolding = false;
+                        StartOverride(index, previousSteps[index].Serial + 1u);
+                        ++DebugClusterReleased;
+                        ++DebugAdaptiveReleased;
+                        if (bRearRequest) ++DebugRearReleased;
+                        if (bUrgent)
+                        {
+                            ++DebugClusterEmergency;
+                            ++DebugAdaptiveEmergency;
+                        }
+                        continue;
+                    }
+                    bHandledCluster = true;
+                }
+            }
+        }
+        // A reset, mode change or lost history may dissolve a held group.
+        // Resume from the held stance rather than jumping into mid-swing.
+        if (plant.bIsClusterHolding && bHandledCluster == false)
+        {
+            plant.bIsClusterHolding = false;
+            if (plant.bIsAnchorLocked && previousSteps.IsValidIndex(index))
+            {
+                RuntimeSteps[index] = previousSteps[index];
+                StartOverride(index, previousSteps[index].Serial + 1u);
+                continue;
+            }
+        }
+        if (plant.bAdaptiveCycle)
+        {
+            const double gap = RelativeCyclePhase(plant.AdaptiveSerial, plant.AdaptivePhase, nominal.Serial, nominal.Phase);
+            const bool bWasSwing = plant.AdaptivePhase < plant.AdaptiveSwing;
+            plant.AdaptivePhase = AdvanceAdaptivePhase(plant.AdaptivePhase, plant.AdaptiveSwing,
+                dt*EffectiveWalkFrequency*(bWasSwing ? plant.AdaptiveSwingRate : plant.AdaptiveRate), gap);
+            if (plant.AdaptivePhase >= plant.AdaptiveSwing)
+            {
+                plant.AdaptiveStanceAge = bWasSwing ? 0.0 : plant.AdaptiveStanceAge + dt;
+                const double newGap = RelativeCyclePhase(plant.AdaptiveSerial, plant.AdaptivePhase, nominal.Serial, nominal.Phase);
+                const bool bNominalStance = nominal.Phase >= nominal.Swing;
+                // Rejoin only with both phases in stance. Never re-enter a
+                // nominal swing while the early swing is still in flight.
+                if (plant.AdaptiveSerial == nominal.Serial && bNominalStance
+                    && FMath::Abs(newGap) <= 0.025
+                    && (plant.bIsAnchorLocked || plant.AdaptiveStanceAge > 0.35))
+                {
+                    plant.bAdaptiveCycle = false;
+                }
+                else if (static_cast<int32>(nominal.Serial - plant.AdaptiveSerial) > 0
+                    && (plant.StanceElapsed >= minimumStance || plant.AdaptiveStanceAge > 0.35))
+                {
+                    // Nominal clock crossed the next cycle before resync.
+                    // Start at zero instead of jumping into a partial swing.
+                    ApplyOverride(index);
+                    StartOverride(index, nominal.Serial);
+                }
+            }
+            if (plant.bAdaptiveCycle)
+            {
+                ApplyOverride(index);
+            }
+        }
+        const FOrganicStep& step = RuntimeSteps[index];
+        if (step.Phase < step.Swing)
+        {
+            if (plant.bCatchUpCycleValid == false || plant.CatchUpSerial != step.Serial)
+            {
+                plant.bCatchUpCycleValid = true;
+                plant.CatchUpSerial = step.Serial;
+                plant.SwingCatchUpFactor = RearRecoveryFactor(plant.RearLagRatio, rearLimit, catchUpMax);
+                plant.SwingForwardProgress = 0.0;
+            }
+            // A nominal swing can be promoted early without restarting
+            // its trajectory or changing its world-space swing start.
+            // Do not accelerate after the destination has been committed.
+            if (plant.bAdaptiveCycle == false && ResolvedSettings.AdaptiveSwingDuration
+                && bHasReachData && plant.RearLagRatio >= rearLimit*0.65
+                && step.Phase/step.Swing < 0.35)
+            {
+                plant.bAdaptiveCycle = true;
+                plant.AdaptiveSerial = step.Serial;
+                plant.AdaptivePhase = step.Phase;
+                plant.AdaptiveSwing = step.Swing;
+                plant.AdaptiveRate = step.Rate;
+                plant.AdaptiveSwingRate = ChooseSwingRate(step.Rate, step.Swing,
+                    RearRecoveryFactor(plant.RearLagRatio, rearLimit, catchUpMax));
+                plant.AdaptiveStanceAge = 0.0;
+                plant.AdaptivePreviousStride = step.PreviousStride;
+                plant.AdaptiveStartSweep = -step.PreviousStride;
+                plant.AdaptiveStartPush = 1.0;
+                ApplyOverride(index);
+            }
+            if (plant.SwingCatchUpFactor > 1.001 || (plant.bAdaptiveCycle && plant.AdaptiveSwingRate > plant.AdaptiveRate + 1.e-4))
+                ++DebugCatchUpSwings;
+            continue;
+        }
+        // A landing that has not locked yet may also be abandoned if it
+        // ends up far behind. Never count a blending foot as real support.
+        if (bHasReachData == false || (plant.bIsAnchorLocked == false && plant.bIsLanding == false))
+            continue;
+        if (plant.bIsAnchorLocked)
+        {
+            supports[index] = 1;
+            ++supportCount;
+        }
+        const FVector anchor = foot;
+        const double currentRatio = FVector::Dist(currentHip, anchor)/plant.LastPhysicalReach;
+        // Even if configured prediction is zero, measure the direction of
+        // extension over one evaluation step for a meaningful release test.
+        const double trendRatio = FVector::Dist(meshWorld.InverseTransformPosition(reactedHipWorld
+            + hipVelocity*FMath::Max(prediction, dt)), anchor)/plant.LastPhysicalReach;
+        const double predictedRatio = FVector::Dist(predictedHip, anchor)/plant.LastPhysicalReach;
+        DebugMaxStanceReach = FMath::Max(DebugMaxStanceReach, currentRatio);
+        bool bUrgent = false;
+        bool bRearUrgent = false;
+        const bool bReachCandidate = IsAdaptiveReleaseCandidate(currentRatio,
+            predictedRatio, trendRatio, threshold, bUrgent);
+        const bool bRearCandidate = IsRearReleaseCandidate(plant.RearLagRatio, predictedRear, rearLimit,
+            ResolvedSettings.EmergencyRearRelease, bRearUrgent);
+        bUrgent |= bRearUrgent;
+        if ((bReachCandidate && plant.bIsAnchorLocked) || (bRearCandidate && (plant.bIsAnchorLocked || bRearUrgent)))
+        {
+            if (plant.StanceElapsed < minimumStance && bUrgent == false)
+            {
+                ++DebugAdaptiveDeferred;
+                continue;
+            }
+            FCandidate& candidate = candidates.AddDefaulted_GetRef();
+            candidate.Index = index;
+            candidate.Urgency = FMath::Max(FMath::Max(currentRatio, predictedRatio),
+                FMath::Max(plant.RearLagRatio, predictedRear)/rearLimit);
+            candidate.bUrgent = bUrgent;
+            candidate.bRear = bRearCandidate;
+        }
+    }
+
+    // Prioritize the most extended legs, with a deterministic tie-break.
+    // A snapshot of previous solved contacts avoids order-dependent decisions.
+    candidates.Sort([](const FCandidate& a, const FCandidate& b)
+    {
+        if (a.bUrgent != b.bUrgent) return a.bUrgent;
+        if (a.Urgency != b.Urgency) return a.Urgency > b.Urgency;
+        return a.Index < b.Index;
+    });
+    const int32 supportFloor = FMath::Min(3, Legs.Num());
+    for (const FCandidate& candidate : candidates)
+    {
+        const int32 index = candidate.Index;
+        const FKMSegmentLegRuntime& leg = Legs[index];
+        bool bHasNearbySupport = false;
+        const int32 neighbors[3] = {leg.Opposite, leg.Neighbors[0], leg.Neighbors[1]};
+        for (const int32 neighbor : neighbors)
+        {
+            bHasNearbySupport |= supports.IsValidIndex(neighbor) && supports[neighbor] != 0;
+        }
+        if (candidate.bUrgent == false && (supportCount <= supportFloor || bHasNearbySupport == false))
+        {
+            ++DebugAdaptiveDeferred;
+            continue;
+        }
+        // Only decrement support for an actually anchored leg.
+        if (supports[index]) --supportCount;
+        supports[index] = 0;
+        StartOverride(index, RuntimeSteps[index].Serial + 1u);
+        ++DebugAdaptiveReleased;
+        if (candidate.bRear) ++DebugRearReleased;
+        if (candidate.bUrgent) ++DebugAdaptiveEmergency;
+    }
+    for (const FFootPlantState& plant : FootPlants)
+    {
+        DebugAdaptiveActive += plant.bAdaptiveCycle ? 1 : 0;
+    }
+}
+
 void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const FTransform& MeshWorld, const TArray<FTransform>& OriginalBody, const TArray<FTransform>& AdjustedBody, TArray<FBoneTransform>& OutBoneTransforms)
 {
     auto GetAdjusted = [&](FCompactPoseBoneIndex Bone, FCompactPoseBoneIndex BodyBone)
@@ -1030,22 +2382,40 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
     if (FootPlants.Num() != Legs.Num() || PreviousGaitPreset != Preset || bPreviousTestWalking != EnableTestWalking)
     {
         FootPlants.Init(FFootPlantState(), Legs.Num());
+        FootHeights.Init(0.0, Legs.Num());
+        FootHeightValid.Init(0, Legs.Num());
+        ParticipationLowSupportTime = 0.0;
+        ResetFootprints();
         BodyReactions.Reset();
         PreviousGaitPreset = Preset;
         bPreviousTestWalking = EnableTestWalking;
     }
     DebugPlantedFeet = 0;
+    DebugFootLockReleased = 0;
+    DebugFootLockError = 0.0;
     DebugGroundIKFeet = 0;
     DebugGroundIKAlpha = 0.0;
     DebugSeparatedPairs = 0;
     DebugRemainingOverlap = 0.0;
-    if (ResolvedSettings.EnableFootGroundIK == false)
+    // Virtual-speed preview stays the V3.26 procedural reference. Real
+    // movement and idle use the world lock when the user enables it.
+    const bool bUseFootLock = ResolvedSettings.EnableFootGroundIK && ResolvedSettings.EnableFootLock
+        && EnableTestWalking == false;
+    if (bUseFootLock == false)
     {
         for (FFootPlantState& plant : FootPlants)
         {
-            plant = FFootPlantState();
+            plant.bIsAnchorLocked = false;
+            plant.bIsLockReleaseActive = false;
+            plant.AnchorMissTime = 0.0;
+            if (ResolvedSettings.EnableFootGroundIK == false)
+            {
+                plant.bGroundReachable = false;
+                plant.GroundIKAlpha = 0.0;
+            }
         }
     }
+    const bool bDynamic = IsDynamicParticipationEnabled();
     struct FPendingLeg
     {
         TArray<FTransform, TInlineAllocator<8>> Solved;
@@ -1053,18 +2423,18 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         FVector Target = FVector::ZeroVector;
         FVector InitialTarget = FVector::ZeroVector;
         double Reach = 0.0;
+        double MinReach = 0.0;
+        FVector Up = FVector::UpVector;
         FVector Forward = FVector::ZeroVector;
         double JointCorridor = 0.0;
         bool bSolve = false;
-        bool bGroundReachable = false;
         double GroundIKAlpha = 0.0;
-        bool bPlanted = false;
-        bool bReachReleased = false;
-        bool bPlantMode = false;
         bool bSwing = false;
+        bool bResting = false;
+        bool bLocked = false;
+        bool bLockCandidate = false;
         double Support = 0.0;
         double Impact = 0.0;
-        double SwingLift = 0.0;
         double LiftCapacity = 0.0;
         double Contact = 0.0;
         int32 RootOutput = INDEX_NONE;
@@ -1079,6 +2449,139 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         HipPositions[I] = Hip;
         BodyPositions[I] = GetAdjusted(Leg.Body,Leg.Body).GetTranslation();
     }
+    // Participation pauses only the rendered pose; OrganicSteps never stop or accelerate.
+    UpdateLegParticipation();
+
+    // V3.31: cluster already captured rest poses, not gait phases or contacts.
+    // Work from the unmodified held pose every frame to avoid cumulative drift.
+    DebugRestClusterPairs = 0;
+    DebugRestClusterTriples = 0;
+    {
+        const int32 count = Legs.Num();
+        const double strength = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterStrength), 0.0, 1.0);
+        const bool bClusterEnabled = bDynamic && ResolvedSettings.bIsRestClusteringEnabled
+            && strength > UE_SMALL_NUMBER;
+        const double spacingRatio = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterSpacingRatio), 0.10, 1.0);
+        const double blendTime = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterBlendTime), 0.03, 0.30);
+        const double blend = 1.0 - FMath::Exp(-3.0*FMath::Clamp(TerrainDt, 0.0, 0.25)/blendTime);
+        TArray<FVector, TInlineAllocator<32>> desiredOffsets;
+        desiredOffsets.Init(FVector::ZeroVector, count);
+
+        auto IsClusterResting = [&](int32 index)
+        {
+            return FootPlants.IsValidIndex(index)
+                && FootPlants[index].bIsParticipationResting == true
+                && FootPlants[index].bParticipationStartValid == true;
+        };
+        auto CanClusterNeighbors = [&](int32 front, int32 rear)
+        {
+            if (IsClusterResting(front) == false || IsClusterResting(rear) == false
+                || Legs[front].Neighbors[1] != rear) return false;
+            const double refGap = Legs[front].RefGap[1];
+            // On compressed inner turns let the original fold/IK own the pose.
+            return refGap <= UE_SMALL_NUMBER
+                || FVector::Dist(HipPositions[front], HipPositions[rear]) >= refGap*0.72;
+        };
+
+        if (bClusterEnabled == true)
+        {
+            for (int32 first = 0; first < count; ++first)
+            {
+                if (IsClusterResting(first) == false
+                    || CanClusterNeighbors(Legs[first].Neighbors[0], first) == true) continue;
+                TArray<int32, TInlineAllocator<8>> run;
+                run.Add(first);
+                for (int32 next = Legs[first].Neighbors[1];
+                    run.Num() < count && CanClusterNeighbors(run.Last(), next) == true;
+                    next = Legs[next].Neighbors[1])
+                {
+                    run.Add(next);
+                }
+                // A singleton remains untouched. Split longer runs into groups
+                // of two/three, never bridge across an active or waking leg.
+                for (int32 start = 0; start + 1 < run.Num();)
+                {
+                    const int32 remaining = run.Num() - start;
+                    const int32 groupSize = remaining == 4 ? 2 : FMath::Min(remaining, 3);
+                    const int32 groupFirst = run[start];
+                    const int32 groupLast = run[start + groupSize - 1];
+                    const FVector firstHip = MeshWorld.TransformPosition(HipPositions[groupFirst]);
+                    FVector axis = firstHip - MeshWorld.TransformPosition(HipPositions[groupLast]);
+                    axis.Z = 0.0;
+                    const double chord = axis.Size();
+                    if (chord <= UE_SMALL_NUMBER)
+                    {
+                        start += groupSize;
+                        continue;
+                    }
+                    axis /= chord;
+                    double arc = 0.0;
+                    for (int32 k = 1; k < groupSize; ++k)
+                    {
+                        FVector gap = MeshWorld.TransformVector(HipPositions[run[start+k-1]] - HipPositions[run[start+k]]);
+                        gap.Z = 0.0;
+                        arc += gap.Size();
+                    }
+                    // Avoid pulling a group across a sharp bend in the body.
+                    if (arc <= UE_SMALL_NUMBER || chord < arc*0.80)
+                    {
+                        start += groupSize;
+                        continue;
+                    }
+                    const double hipGap = chord/static_cast<double>(groupSize - 1);
+                    const double spacing = hipGap*spacingRatio;
+                    double projections[3] = {};
+                    double center = 0.0;
+                    double low = TNumericLimits<double>::Max();
+                    double high = -TNumericLimits<double>::Max();
+                    for (int32 k = 0; k < groupSize; ++k)
+                    {
+                        const int32 index = run[start+k];
+                        const FTransform body = GetAdjusted(Legs[index].Body, Legs[index].Body);
+                        const FVector held = MeshWorld.TransformPosition(body.TransformPosition(FootPlants[index].ParticipationStartBodyLocal));
+                        projections[k] = FVector::DotProduct(held-firstHip, axis);
+                        center += projections[k];
+                        low = FMath::Min(low, projections[k]);
+                        high = FMath::Max(high, projections[k]);
+                    }
+                    center /= static_cast<double>(groupSize);
+                    // Already packed legs keep their pose. Existing neighbor
+                    // separation still owns the minimum safe endpoint order.
+                    if (high-low > spacing*static_cast<double>(groupSize - 1))
+                    {
+                        for (int32 k = 0; k < groupSize; ++k)
+                        {
+                            const int32 index = run[start+k];
+                            const double slot = center + (0.5*static_cast<double>(groupSize - 1)-static_cast<double>(k))*spacing;
+                            const double shift = FMath::Clamp((slot-projections[k])*strength, -hipGap, hipGap);
+                            const FTransform body = GetAdjusted(Legs[index].Body, Legs[index].Body);
+                            desiredOffsets[index] = body.InverseTransformVector(MeshWorld.InverseTransformVector(axis*shift));
+                        }
+                    }
+                    if (groupSize == 2) ++DebugRestClusterPairs;
+                    else ++DebugRestClusterTriples;
+                    start += groupSize;
+                }
+            }
+        }
+        for (int32 index = 0; index < count; ++index)
+        {
+            FFootPlantState& plant = FootPlants[index];
+            if (IsClusterResting(index) == true)
+            {
+                plant.RestClusterOffsetBodyLocal = FMath::Lerp(plant.RestClusterOffsetBodyLocal, desiredOffsets[index], blend);
+            }
+            else if (plant.bIsParticipationWaking == false || plant.bParticipationStartValid == false)
+            {
+                plant.RestClusterOffsetBodyLocal = FVector::ZeroVector;
+            }
+            // Waking retains its last offset; the original participationAlpha
+            // releases the actual held pose continuously into the normal gait.
+        }
+    }
+    DebugAdaptiveReleased = DebugAdaptiveEmergency = DebugAdaptiveDeferred = DebugAdaptiveActive = 0;
+    DebugRearReleased = DebugCatchUpSwings = 0;
+    DebugMaxStanceReach = DebugMaxRearLag = 0.0;
     const double Start = FMath::Clamp(static_cast<double>(FoldStartRatio), 0.1, 1.0);
     const double Full = FMath::Clamp(static_cast<double>(FoldFullRatio), 0.0, Start - 0.01);
     const double Elevations[4] = {ResolvedSettings.UpperElevation, ResolvedSettings.MiddleElevation, ResolvedSettings.LowerElevation, ResolvedSettings.TipElevation};
@@ -1121,7 +2624,11 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             SampleOrganicStep(Fallback,I);
             Fallback.PreviousStride = Fallback.Stride;
             Fallback.Phase = GetLegPhase(Leg, ResolvedSettings, WalkPhase);
-            if (IsHeavyIndependentTiming() == true)
+            if (IsHeavyCoordinatedTiming() == true)
+            {
+                UpdateHeavyCoordinatedStep(Fallback, I, true);
+            }
+            else if (IsHeavyIndependentTiming() == true)
             {
                 SampleHeavyTiming(Fallback, I);
                 Fallback.Phase = WrapLegPhase(Fallback.Phase + Fallback.PhaseBias);
@@ -1130,12 +2637,43 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         const FOrganicStep& Step=OrganicSteps.IsValidIndex(I) ? OrganicSteps[I] : Fallback;
         const double Swing=Step.Swing;
         const double P=Step.Phase;
-        const bool bSwing=P<Swing;
-        const double T=bSwing ? GetSwingProgress(P/Swing, Step.HoverFraction) : (P-Swing)/(1.0-Swing);
+        // Preserve the gait through the ordinary start/stop weight envelope.
+        const bool bRuntimeIdle = WalkWeight <= UE_SMALL_NUMBER;
+        const bool bSwing = bRuntimeIdle == false && P < Swing;
+        FFootPlantState& plant = FootPlants[I];
+        plant.bParticipationHasNominalPhase = true;
+        plant.bParticipationWasNominalSwing = bSwing;
+        const bool bCaptureRest = plant.bIsParticipationResting && plant.bParticipationStartValid == false;
+        const bool bHold = plant.bParticipationStartValid
+            && (plant.bIsParticipationResting || plant.bIsParticipationWaking);
+        const double participationAlpha = bHold
+            ? (plant.bIsParticipationResting ? 0.0 : Smoother01(plant.ParticipationAge/FMath::Max(0.01, plant.ParticipationWakeDuration)))
+            : 1.0;
+        const double T = bRuntimeIdle ? 0.5
+            : (bSwing ? GetSwingProgress(P/Swing, Step.HoverFraction) : (P-Swing)/(1.0-Swing));
         // Asymmetric release/fold/reach/plant envelopes, zero at contact.
-        const double Lift=bSwing ? FMath::SmoothStep(0.0,0.30,T)*(1.0-FMath::SmoothStep(0.48,1.0,T)) : 0.0;
-        const double Tuck=bSwing ? FMath::SmoothStep(0.0,0.22,T)*(1.0-FMath::SmoothStep(0.40,0.92,T)) : 0.0;
-        const double ReachPhase=bSwing ? FMath::SmoothStep(0.12,0.92,T) : 1.0-T;
+        const bool bCoordinated = IsHeavyCoordinatedTiming();
+        const double smoothness = FMath::Clamp(static_cast<double>(ResolvedSettings.RecoverySmoothness), 0.0, 1.0);
+        const double toeOff = FMath::Clamp(static_cast<double>(ResolvedSettings.ToeOffFraction), 0.10, 0.45);
+        const double riseT = T;
+        const double legacyLift = FMath::SmoothStep(0.0,0.30,riseT)*(1.0-FMath::SmoothStep(0.48,1.0,T));
+        const double legacyTuck = FMath::SmoothStep(0.0,0.22,riseT)*(1.0-FMath::SmoothStep(0.40,0.92,T));
+        // Rise gently from the rear contact, fold after release, extend
+        // gradually on approach. The quintic envelopes have zero endpoint
+        // velocity and acceleration in normalized swing time.
+        const double Lift = bSwing ? (bCoordinated
+            ? FMath::Lerp(legacyLift, SmoothRange(0.0, FMath::Min(0.55, toeOff + 0.16), riseT)
+                *(1.0 - SmoothRange(0.48, 1.0, T)), smoothness) : legacyLift) : 0.0;
+        const double Tuck = bSwing ? (bCoordinated
+            ? FMath::Lerp(legacyTuck, SmoothRange(0.0, FMath::Min(0.55, toeOff + 0.12), riseT)
+                *(1.0 - SmoothRange(0.48, 1.0, T)), smoothness) : legacyTuck) : 0.0;
+        const double ReachPhase = bSwing
+            ? (bCoordinated ? PolishedHeavyReach(riseT, Swing, smoothness) : FMath::SmoothStep(0.12,0.92,T))
+            : 1.0-T;
+        const double push = bCoordinated && bRuntimeIdle == false
+            ? FMath::Clamp(static_cast<double>(ResolvedSettings.PushOffStrength), 0.0, 1.0)
+                * (bSwing ? (1.0 - SmoothRange(0.0, toeOff, riseT)) : SmoothRange(0.45, 1.0, T))
+            : 0.0;
         const double GaitSweep=(2.0*ReachPhase-1.0)*WalkWeight;
         const bool bHeavyShape = Preset == EKMSegmentLegPreset::Heavy;
         // Swing travels from the previous rear endpoint to the new forward
@@ -1145,6 +2683,12 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             ? (bSwing ? FMath::Lerp(-Step.PreviousStride, Step.Stride, ReachPhase)
                 : (2.0*ReachPhase-1.0)*Step.Stride)*WalkWeight
             : GaitSweep;
+        // Freeze the gait seed at the selected contact posture; on wake blend
+        // toward the unmodified nominal seed without changing phase.
+        const double poseSweep = bHold ? FMath::Lerp(plant.ParticipationHoldSweep, ShapeSweep, participationAlpha) : ShapeSweep;
+        const double posePush = bHold ? FMath::Lerp(plant.ParticipationHoldPush, push*WalkWeight, participationAlpha) : push*WalkWeight;
+        const double poseLift = Lift*participationAlpha;
+        const double poseTuck = Tuck*participationAlpha;
         const double ShapeBend = bHeavyShape
             ? Step.Bend * FMath::Lerp(1.0, Step.Height, 0.65) : Step.Bend;
         const double FoldStyle = Preset == EKMSegmentLegPreset::Agile ? 1.0 : Preset == EKMSegmentLegPreset::Heavy ? 0.85 : Preset == EKMSegmentLegPreset::Crawling ? 0.30 : 0.60;
@@ -1182,11 +2726,17 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         // Conservative longitudinal envelope: use all segment lengths plus a
         // terminal-length estimate. No collision or mesh-radius claim is made.
         double Reach = 0.0;
+        double longestLink = 0.0;
         for (int32 Joint = 1; Joint < jointCount; ++Joint)
         {
-            Reach += FVector::Dist(Input[Joint].GetTranslation(), Input[Joint + 1].GetTranslation());
+            const double length = FVector::Dist(Input[Joint].GetTranslation(), Input[Joint + 1].GetTranslation());
+            Reach += length;
+            longestLink = FMath::Max(longestLink, length);
         }
-        Reach += FVector::Dist(Input[jointCount - 1].GetTranslation(), Input[jointCount].GetTranslation()) * FMath::Clamp(static_cast<double>(ResolvedSettings.TipLengthRatio), 0.1, 2.0);
+        const double terminalLength = FVector::Dist(Input[jointCount - 1].GetTranslation(), Input[jointCount].GetTranslation())
+            * FMath::Clamp(static_cast<double>(ResolvedSettings.TipLengthRatio), 0.1, 2.0);
+        Reach += terminalLength;
+        longestLink = FMath::Max(longestLink, terminalLength);
         double Gap = TNumericLimits<double>::Max();
         for (int32 Slot = 0; Slot < 2; ++Slot)
         {
@@ -1198,6 +2748,8 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             }
         }
         const bool bBounded = Gap < TNumericLimits<double>::Max() && Reach > UE_SMALL_NUMBER;
+        plant.ParticipationHipGapWorld = bBounded
+            ? MeshWorld.TransformVector(Forward*Gap).Size() : 0.0;
         // Keep a soft corridor on straight sections; tighten on compressed turns.
         // This is a heuristic, not a physical leg collision solver.
         const double Coordination = FMath::Clamp(static_cast<double>(ResolvedSettings.SeparationStrength), 0.0, 1.0);
@@ -1213,7 +2765,9 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         TArray<FTransform, TInlineAllocator<8>>& Solved = Work.Solved;
         Solved.SetNum(jointCount);
         Work.Reach = Reach;
+        Work.MinReach = FMath::Max(0.0, 2.0*longestLink - Reach);
         Work.Forward = Forward;
+        Work.Up = Up;
         Work.JointCorridor = bBounded ? Gap * 0.70 : Reach;
         FVector NeutralTip = HipPositions[I];
         for (int32 Joint = 1; Joint <= jointCount; ++Joint)
@@ -1245,7 +2799,7 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             }
             // A proximal swing bias gives the CCD solver a moving knee seed.
             const double JointBias = 1.0 - 0.54 * static_cast<double>(Joint - 1) / static_cast<double>(jointCount - 1);
-            FVector Planar = (BasePlanar + Forward * (ShapeSweep * FoldStyle * JointBias * 0.38)).GetSafeNormal();
+            FVector Planar = (BasePlanar + Forward * (poseSweep * FoldStyle * JointBias * 0.38)).GetSafeNormal();
             if (bBounded && !Lateral.IsNearlyZero() && !Forward.IsNearlyZero())
             {
                 // Limit reference direction as well as walking sweep. This keeps
@@ -1259,7 +2813,10 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             NeutralTip += (BasePlanar*FMath::Cos(NeutralAngle)+Up*FMath::Sin(NeutralAngle))*SegmentLength;
             const double SwingFold[4] = {32.0, 18.0, -24.0, -12.0};
             const double TuckBias[4] = {8.0, 12.0, -8.0, -8.0};
-            const double Angle = FMath::DegreesToRadians(FMath::Clamp(SampleLegProfile(Elevations, Joint - 1, jointCount) + Fold * SampleLegProfile(FoldSigns, Joint - 1, jointCount) + SampleLegProfile(SwingFold, Joint - 1, jointCount)*Lift*WalkWeight*FoldStyle*ShapeBend + SampleLegProfile(TuckBias, Joint - 1, jointCount)*Tuck*WalkWeight*FMath::Max(0.0,Step.Inward)*3.0, -85.0, 85.0));
+            // Prefer a less folded seed during late stance and toe-off.
+            // IK still owns the physical contact and all link lengths.
+            const double PushBias[4] = {-8.0, -4.0, 5.0, 9.0};
+            const double Angle = FMath::DegreesToRadians(FMath::Clamp(SampleLegProfile(Elevations, Joint - 1, jointCount) + Fold * SampleLegProfile(FoldSigns, Joint - 1, jointCount) + posePush*SampleLegProfile(PushBias, Joint - 1, jointCount) + SampleLegProfile(SwingFold, Joint - 1, jointCount)*poseLift*WalkWeight*FoldStyle*ShapeBend + SampleLegProfile(TuckBias, Joint - 1, jointCount)*poseTuck*WalkWeight*FMath::Max(0.0,Step.Inward)*3.0, -85.0, 85.0));
             const FVector Target = (Planar * FMath::Cos(Angle) + Up * FMath::Sin(Angle)).GetSafeNormal();
             if (!Source.IsNearlyZero() && !Target.IsNearlyZero())
             {
@@ -1286,7 +2843,18 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             const double Variation = (1.0 + FMath::Sin(Seed) * FMath::Clamp(Organic, 0.0, 0.5)) * (1.0 + Organic*(0.20-0.35*U));
             const double HeightVariation = (1.0 + FMath::Cos(Seed*1.71) * FMath::Clamp(Organic, 0.0, 0.5)) * (1.0 + Organic*(0.30-0.45*U));
             // Preset distances are reference values at 100 cm leg reach.
-            const double RequestedTravel = FMath::Clamp(static_cast<double>(ResolvedSettings.StrideLength)*Reach/100.0, 0.0, Reach*1.1);
+            const double strideCap = FMath::Clamp(static_cast<double>(ResolvedSettings.StrideLength)*Reach/100.0, 0.0, Reach*1.1);
+            // Convert world cm/s to component units along this segment. At
+            // steady velocity: push distance = speed * actual local stance time.
+            const FVector forwardWorld = MeshWorld.TransformVectorNoScale(Forward).GetSafeNormal();
+            const double localSpeed = MeshWorld.InverseTransformVector(forwardWorld*static_cast<double>(EffectiveMoveSpeed)).Size();
+            const double nominalHz = EnableTestWalking && FreezeWalkingPhase
+                ? FMath::Clamp(static_cast<double>(ResolvedSettings.WalkFrequency)*SmoothedSpeedRatio, 0.0,
+                    FMath::Max(0.1, static_cast<double>(ResolvedSettings.MaxWalkFrequency)))
+                : EffectiveWalkFrequency;
+            const double localHz = nominalHz*Step.Rate;
+            const double RequestedTravel = bCoordinated && ResolvedSettings.VelocityDrivenStride
+                ? VelocityStanceTravel(localSpeed, localHz, 1.0 - Swing, strideCap) : strideCap;
             const double baseHalfTravel = 0.5*RequestedTravel*StrideScale*Amplitude*Variation*WalkWeight;
             const double HalfTravel = baseHalfTravel * (bHeavyShape ? Step.Stride : 1.0);
             const double previousHalfTravel = baseHalfTravel * (bHeavyShape ? Step.PreviousStride : 1.0);
@@ -1309,12 +2877,7 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             DebugRequestedTravel = FMath::Max(DebugRequestedTravel, bHeavyShape ? previousHalfTravel+HalfTravel : HalfTravel*2.0);
             DebugAppliedTravel = FMath::Max(DebugAppliedTravel, bHeavyShape ? previousAppliedHalfTravel+AppliedHalfTravel : AppliedHalfTravel*2.0);
             DebugLiftHeight = FMath::Max(DebugLiftHeight, LiftHeight);
-            const bool bWantsPlant = ResolvedSettings.EnableFootGroundIK && !EnableTestWalking && WalkWeight > 0.5 && EffectiveMoveSpeed >= MinWalkSpeed;
-            FFootPlantState& Plant = FootPlants[I];
-            const FVector HipWorld = MeshWorld.TransformPosition(HipPositions[I]);
-            const double WorldReach = Reach * MeshWorld.GetScale3D().GetAbsMax();
             const FVector UpWorld = MeshWorld.TransformVectorNoScale(Up).GetSafeNormal();
-            const FVector Landing = MeshWorld.TransformPosition(RestTip + Forward*AppliedHalfTravel);
             const double cycleTravel = bHeavyShape
                 ? (bSwing ? FMath::Lerp(-previousAppliedHalfTravel, AppliedHalfTravel, ReachPhase)
                     : (2.0*ReachPhase-1.0)*AppliedHalfTravel)*WalkWeight
@@ -1324,139 +2887,200 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             const double RestWidth=FMath::Max(0.0,FVector::DotProduct(RestTip-HipPositions[I],Lateral));
             const double Inward=FMath::Clamp(Step.Inward*Reach,-Reach*0.15,RestWidth*0.55);
             const FVector SwingOutWorld=MeshWorld.TransformVector(Lateral*(-Inward*Tuck*WalkWeight));
-            // Trace a fresh prospective landing, or a reachable grounded anchor.
-            // Never feed a solved/airborne IK target back into the next query.
-            const bool bUseAnchor = bWantsPlant && bSwing == false && Plant.bValid && Plant.bSwing == false
-                && Plant.bGroundReachable && FVector::Dist(MeshWorld.InverseTransformPosition(Plant.Anchor), HipPositions[I]) <= Reach;
-            if (bWantsPlant && bSwing == false && Plant.bSwing == false && bUseAnchor == false)
+            // Preserve the normal swing; no shared XY landing destination.
+            FVector proceduralWorld = CycleTarget + UpWorld*LiftHeight + SwingOutWorld;
+            double baseZ = CycleTarget.Z;
+            if (bHold)
             {
-                Plant.bValid = false;
+                FVector heldWorld = MeshWorld.TransformPosition(Body.TransformPosition(plant.ParticipationStartBodyLocal));
+                if (plant.RestClusterOffsetBodyLocal.IsNearlyZero() == false)
+                {
+                    FVector clusterOffset = MeshWorld.TransformVector(Body.TransformVector(plant.RestClusterOffsetBodyLocal));
+                    clusterOffset.Z = 0.0;
+                    // Apply before ground query, so existing terrain-height
+                    // correction samples the shifted XY instead of the old pose.
+                    const FVector vertical = MeshWorld.InverseTransformVectorNoScale(FVector::UpVector).GetSafeNormal();
+                    const double radius = FMath::Max(Work.MinReach, Reach*0.88);
+                    const FVector holdCS = LimitFreeFootReach(MeshWorld.InverseTransformPosition(heldWorld+clusterOffset),
+                        HipPositions[I], vertical, Work.MinReach, radius);
+                    heldWorld = MeshWorld.TransformPosition(holdCS);
+                }
+                proceduralWorld = FMath::Lerp(heldWorld, proceduralWorld, participationAlpha);
+                baseZ = FMath::Lerp(heldWorld.Z, baseZ, participationAlpha);
             }
-            const FVector query = bWantsPlant ? (bUseAnchor ? Plant.Anchor : Landing) : CycleTarget;
+            // Capture a sustainable stance pose. Do not inherit a stretched
+            // world anchor when transitioning from supporting to resting.
+            if (bDynamic && bCaptureRest)
+            {
+                const FVector vertical = MeshWorld.InverseTransformVectorNoScale(FVector::UpVector).GetSafeNormal();
+                const double radius = FMath::Max(Work.MinReach, Reach*0.88);
+                const FVector holdCS = LimitFreeFootReach(MeshWorld.InverseTransformPosition(proceduralWorld),
+                    HipPositions[I], vertical, Work.MinReach, radius);
+                proceduralWorld = MeshWorld.TransformPosition(holdCS);
+                baseZ = proceduralWorld.Z;
+            }
+            FVector nominalQuery = proceduralWorld;
+            nominalQuery.Z = baseZ;
+
+            // A PoseHold follows its own segment with terrain-height IK.
+            // Actual supporting feet still hold their world anchor. During
+            // stop, finish the waking blend before reacquiring idle lock.
+            const bool bWantsLock = bUseFootLock
+                && (plant.bIsParticipationResting || bSwing == false)
+                && (bDynamic == false || (plant.bIsParticipationResting == false
+                    && plant.bIsParticipationWaking == false));
+            bool bReleased = false;
+            bool bDiscarded = false;
+            if (plant.bIsAnchorLocked)
+            {
+                const double anchorDistance = FVector::Dist(MeshWorld.InverseTransformPosition(plant.Anchor), HipPositions[I]);
+                if (anchorDistance > FMath::Max(1.0, Reach*3.0))
+                {
+                    // Teleport/large discontinuity: discard stale world data.
+                    plant.bIsAnchorLocked = false;
+                    plant.bIsLockReleaseActive = false;
+                    plant.AnchorMissTime = 0.0;
+                    bDiscarded = true;
+                    ++DebugFootLockReleased;
+                }
+                else if (bWantsLock == false)
+                {
+                    plant.bIsAnchorLocked = false;
+                    plant.AnchorMissTime = 0.0;
+                    bReleased = true;
+                    ++DebugFootLockReleased;
+                }
+            }
+            FVector query = plant.bIsAnchorLocked ? plant.Anchor : nominalQuery;
             FootRequests[I] = query;
+            bool bHit = ResolvedSettings.EnableFootGroundIK && HasGround(FootGround, I, query);
             FVector groundPoint = query;
-            const bool bHit = ResolvedSettings.EnableFootGroundIK && HasGround(FootGround,I,query);
             if (bHit)
             {
                 groundPoint.Z = FootGround[I].Point.Z + ResolvedSettings.FootGroundOffset;
             }
-            // The trace range may extend well beyond the actual leg. Reject
-            // unreachable support in component space (including mesh scale).
-            const double reachLimit = Reach * (Plant.bGroundReachable ? 1.02 : 1.0);
-            const bool bGround = bHit && Reach > UE_SMALL_NUMBER
-                && FVector::DistSquared(MeshWorld.InverseTransformPosition(groundPoint), HipPositions[I]) <= FMath::Square(reachLimit);
-            const bool bPlantMode = bWantsPlant && bGround;
-            const bool bWasGrounded = Plant.bGroundReachable;
-            Plant.bGroundReachable = bGround;
-            if (bGround == false)
+            if (plant.bIsAnchorLocked)
             {
-                Plant.bValid = false;
-            }
-            const double blendTime = FMath::Clamp(static_cast<double>(ResolvedSettings.GroundIKBlendTime), 0.0, 1.0);
-            const double blendStep = blendTime > UE_SMALL_NUMBER ? TerrainDt / blendTime : 1.0;
-            const double alphaGoal = bGround ? 1.0 : 0.0;
-            Plant.GroundIKAlpha = FMath::Clamp(Plant.GroundIKAlpha
-                + FMath::Clamp(alphaGoal - Plant.GroundIKAlpha, -blendStep, blendStep), 0.0, 1.0);
-            if (ResolvedSettings.EnableFootGroundIK == false)
-            {
-                Plant.GroundIKAlpha = 0.0;
-            }
-            FVector GroundTarget = bWantsPlant ? Landing : CycleTarget;
-            if (bGround)
-            {
-                ++ValidFootHits;
-                GroundTarget.Z = groundPoint.Z;
-            }
-            FVector TargetWorld = GroundTarget;
-            if (bPlantMode)
-            {
-                // Invalidate stale anchors on teleport or when the leg is overstretched.
-                if (Plant.bValid && FVector::Dist(HipWorld,Plant.LastTarget)>WorldReach*1.10) Plant.bValid=false;
-                if (!Plant.bValid)
+                const double worldReach = Reach*MeshWorld.GetScale3D().GetAbsMax();
+                const double xyTolerance = FMath::Clamp(worldReach*0.12, 2.0, 20.0);
+                const double zTolerance = FMath::Clamp(worldReach*0.06, 3.0, 12.0);
+                const bool bConfirmed = bHit && FootGround.IsValidIndex(I)
+                    && FVector::DistSquared2D(FootGround[I].Request, query) <= FMath::Square(xyTolerance)
+                    && FMath::Abs(groundPoint.Z - plant.Anchor.Z) <= zTolerance;
+                plant.AnchorMissTime = bConfirmed ? 0.0 : plant.AnchorMissTime + TerrainDt;
+                if (plant.AnchorMissTime <= FMath::Clamp(static_cast<double>(ResolvedSettings.FootLockGroundGraceTime), 0.0, 0.25))
                 {
-                    Plant.Anchor = GroundTarget;
-                    Plant.LastTarget = Plant.Anchor;
-                    Plant.SwingStart = Plant.Anchor;
-                    Plant.bSwing = bSwing;
-                    Plant.bValid = true;
-                }
-                if (bSwing)
-                {
-                    if (!Plant.bSwing) Plant.SwingStart = Plant.LastTarget;
-                    TargetWorld = FMath::Lerp(Plant.SwingStart, GroundTarget, FMath::SmoothStep(0.0,1.0,T));
-                    TargetWorld += UpWorld * LiftHeight + SwingOutWorld;
+                    // Async sample misses must not move a reachable anchor.
+                    groundPoint = plant.Anchor;
+                    bHit = true;
                 }
                 else
                 {
-                    if (Plant.bSwing) Plant.Anchor = GroundTarget;
-                    // Without a valid ground hit do not claim a planted contact.
-                    if (FVector::Dist(MeshWorld.InverseTransformPosition(Plant.Anchor), HipPositions[I]) <= Reach*0.99)
-                    {
-                        TargetWorld = Plant.Anchor;
-                        Work.bPlanted = !Plant.bSwing;
-                    }
-                    else
-                    {
-                        TargetWorld = FMath::Lerp(Plant.LastTarget,GroundTarget,FMath::Clamp(TerrainDt*12.0,0.0,1.0));
-                        Plant.Anchor = TargetWorld;
-                    }
+                    plant.bIsAnchorLocked = false;
+                    plant.AnchorMissTime = 0.0;
+                    bReleased = true;
+                    ++DebugFootLockReleased;
+                    query = nominalQuery;
+                    FootRequests[I] = query;
+                    // The old anchor trace cannot stand in for a new surface.
+                    bHit = false;
+                    groundPoint = query;
                 }
-                Plant.bSwing = bSwing;
-                Plant.LastTarget = TargetWorld;
             }
-            else
+            const bool bWasGroundReachable = plant.bGroundReachable;
+            const double reachLimit = Reach * (bWasGroundReachable ? 1.02 : 1.0);
+            // An existing lock is bounded in the final hip solve, not by
+            // a reach-triggered release. It never advances the step clock.
+            const bool bGround = bHit && Reach > UE_SMALL_NUMBER
+                && (plant.bIsAnchorLocked || FVector::DistSquared(MeshWorld.InverseTransformPosition(groundPoint), HipPositions[I]) <= FMath::Square(reachLimit));
+            plant.bGroundReachable = bGround;
+            if (bCaptureRest)
             {
-                Plant.bValid = false;
-                TargetWorld += UpWorld*LiftHeight + SwingOutWorld;
+                // Real gameplay with ground IK must have a reachable surface
+                // during stance. Preview/IK-off can use the virtual plane.
+                // When releasing a formerly supported anchor the trace still
+                // belongs to that anchor for one frame. Permit pose capture
+                // from the previous contact; the new target is traced next.
+                if (bSwing == false && (bGround || (bDynamic && bWasGroundReachable)
+                    || ResolvedSettings.EnableFootGroundIK == false || EnableTestWalking))
+                {
+                    plant.ParticipationStartBodyLocal = Body.InverseTransformPosition(MeshWorld.InverseTransformPosition(proceduralWorld));
+                    plant.ParticipationHoldSweep = ShapeSweep;
+                    plant.ParticipationHoldPush = push*WalkWeight;
+                    plant.bParticipationStartValid = true;
+                }
+                else
+                {
+                    plant.bIsParticipationResting = false;
+                    ++DebugParticipationActive;
+                    --DebugParticipationResting;
+                }
             }
-            // Blend the ground correction relative to the actual FK endpoint.
-            // On a miss, fade the last correction in body space so an old
-            // world anchor cannot pull a flying leg back toward the ground.
-            Work.Tip = Tip;
-            Work.Target = MeshWorld.InverseTransformPosition(TargetWorld);
-            Work.bGroundReachable = bGround;
-            Work.GroundIKAlpha = Plant.GroundIKAlpha;
             if (ResolvedSettings.EnableFootGroundIK)
             {
-                if (bGround)
-                {
-                    const FVector correction = Body.InverseTransformVectorNoScale(Work.Target - Tip);
-                    // Reacquisition starts from the previous fading correction.
-                    // At full contact the solver follows the current target directly.
-                    const double correctionBlend = (bWasGrounded && Plant.GroundIKAlpha >= 1.0)
-                        ? 1.0 : FMath::Clamp(blendStep, 0.0, 1.0);
-                    Plant.GroundCorrectionBodyLocal = FMath::Lerp(Plant.GroundCorrectionBodyLocal, correction, correctionBlend);
-                }
-                if (Plant.GroundIKAlpha <= UE_SMALL_NUMBER)
-                {
-                    Plant.GroundCorrectionBodyLocal = FVector::ZeroVector;
-                }
-                Work.Target = Tip + Body.TransformVectorNoScale(Plant.GroundCorrectionBodyLocal) * Plant.GroundIKAlpha;
-                Work.bSolve = Plant.GroundIKAlpha > UE_SMALL_NUMBER;
-                // Do not report a locked foot until the ground blend is complete.
-                Work.bPlanted = Work.bPlanted && Plant.GroundIKAlpha >= 1.0;
-                DebugGroundIKFeet += Work.bSolve ? 1 : 0;
-                DebugGroundIKAlpha = FMath::Max(DebugGroundIKAlpha, Plant.GroundIKAlpha);
+                UpdateHeightOnlyCorrection(TerrainDt,
+                    FMath::Clamp(static_cast<double>(ResolvedSettings.GroundIKBlendTime), 0.0, 1.0),
+                    FMath::Max(0.0, static_cast<double>(ResolvedSettings.GroundHeightSmoothTime)),
+                    bGround, groundPoint.Z - baseZ,
+                    FootHeights[I], plant.GroundIKAlpha, FootHeightValid[I]);
             }
             else
             {
-                // Existing procedural walking IK when ground IK is disabled.
-                Work.bSolve = true;
+                FootHeights[I] = 0.0;
+                FootHeightValid[I] = 0;
+                plant.GroundIKAlpha = 0.0;
             }
-            // Preview retains virtual support when terrain IK is disabled.
-            // Airborne legs contribute no new ground support.
-            const double Contact = ResolvedSettings.EnableFootGroundIK
-                ? (bGround ? Plant.GroundIKAlpha : 0.0) : (EnableTestWalking ? 1.0 : 0.0);
-            Work.Contact = Contact;
-            Work.SwingLift = Lift;
+
+            // The ordinary V3.26 curve always exists independently of Lock.
+            FVector targetWorld = proceduralWorld;
+            targetWorld.Z += FootHeights[I]*plant.GroundIKAlpha;
+            if (bReleased && bDiscarded == false && plant.bHasActualFoot)
+            {
+                plant.bIsLockReleaseActive = true;
+                plant.LockReleaseElapsed = 0.0;
+                plant.LockReleaseDuration = FMath::Clamp(0.22*Swing/FMath::Max(0.1, localHz), 0.035, 0.12);
+                plant.LockReleaseOffsetWorld = plant.LastActualFootWorld - targetWorld;
+            }
+            if (plant.bIsLockReleaseActive)
+            {
+                if (bReleased == false)
+                {
+                    plant.LockReleaseElapsed += TerrainDt;
+                }
+                const double progress = Smoother01(plant.LockReleaseElapsed/FMath::Max(0.01, plant.LockReleaseDuration));
+                targetWorld += plant.LockReleaseOffsetWorld*(1.0-progress);
+                if (progress >= 1.0)
+                {
+                    plant.bIsLockReleaseActive = false;
+                }
+            }
+            Work.bLocked = plant.bIsAnchorLocked;
+            Work.bLockCandidate = bWantsLock && bGround && plant.bIsAnchorLocked == false
+                && plant.bIsLockReleaseActive == false && bReleased == false && bDiscarded == false
+                && plant.GroundIKAlpha >= 1.0 - UE_SMALL_NUMBER;
+            if (Work.bLocked)
+            {
+                targetWorld = plant.Anchor;
+            }
+            Work.Tip = Tip;
+            Work.Target = MeshWorld.InverseTransformPosition(targetWorld);
+            Work.GroundIKAlpha = plant.GroundIKAlpha;
+            Work.bSolve = true;
+            if (bGround) ++ValidFootHits;
+            if (plant.GroundIKAlpha > UE_SMALL_NUMBER) ++DebugGroundIKFeet;
+            DebugGroundIKAlpha = FMath::Max(DebugGroundIKAlpha, plant.GroundIKAlpha);
+
+            // Roll/bob use phase-derived support only, never locked endpoints.
+            const double contact = (ResolvedSettings.EnableFootGroundIK
+                ? (bGround ? plant.GroundIKAlpha : 0.0) : 1.0)
+                * (plant.bIsParticipationResting ? 0.0 : participationAlpha);
+            Work.Contact = contact;
             Work.LiftCapacity = FMath::Clamp(static_cast<double>(ResolvedSettings.StepHeight)*Reach/100.0,0.0,Reach*0.45)*HeightVariation*(bHeavyShape ? Step.Height : 1.0);
-            // Runtime support is a grounded stance target, not a measured force.
-            // A smooth loading envelope gives flat-ground motion as well.
-            Work.Support = !bSwing ? Contact * FMath::SmoothStep(0.0,0.22,T)
+            Work.Support = bSwing == false ? contact * FMath::SmoothStep(0.0,0.22,T)
                 * (1.0-FMath::SmoothStep(0.72,1.0,T)) : 0.0;
-            Work.Impact = !bSwing ? Contact * FMath::Exp(-T*9.0) * FMath::SmoothStep(0.0,0.06,T) : 0.0;
-            Work.bPlantMode = bPlantMode;
-            Work.bSwing = bSwing;
+            Work.Impact = bSwing == false ? contact * FMath::Exp(-T*9.0) * FMath::SmoothStep(0.0,0.06,T) : 0.0;
+            Work.bResting = plant.bIsParticipationResting;
+            Work.bSwing = bSwing && Work.bResting == false && participationAlpha > UE_SMALL_NUMBER;
             Work.InitialTarget = Work.Target;
         }
     }
@@ -1513,7 +3137,15 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
                 // shoulder width. Keep the sign derived from real geometry.
                 const double HeightScale=FMath::Max(Width*0.10, FMath::Max(LF.LiftCapacity,RF.LiftCapacity)*0.65);
                 const double GroundSupport = ResolvedSettings.EnableFootGroundIK ? FMath::Max(LF.Contact, RF.Contact) : 1.0;
-                L.Roll=RollAmp*FMath::Clamp(Height/FMath::Max(HeightScale,1.0),-1.0,1.0)*Sign*GroundSupport;
+                const double heightSignal = FMath::Clamp(Height/FMath::Max(HeightScale,1.0), -1.0, 1.0)*GroundSupport;
+                const double loadWeight = FMath::Clamp(static_cast<double>(ResolvedSettings.GroundLoadRollWeight), 0.0, 1.0);
+                // Phase-derived support: a swinging foot cannot contribute load.
+                const double leftLoad = LF.bSwing == false ? LF.Support : 0.0;
+                const double rightLoad = RF.bSwing == false ? RF.Support : 0.0;
+                const double loadSignal = FMath::Clamp(leftLoad - rightLoad, -1.0, 1.0);
+                // Preserve the height-driven attitude; add a small stance
+                // transfer in the physically correct direction.
+                L.Roll = RollAmp*FMath::Clamp(heightSignal + loadSignal*loadWeight, -1.0, 1.0)*Sign;
             }
             // Loading and impact are stance-derived proxies. No foot reach
             // error or individual IK clamp is allowed to reshape the body.
@@ -1608,12 +3240,21 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             if (OutBoneTransforms.IsValidIndex(W.RootOutput)) MoveBone(OutBoneTransforms[W.RootOutput].Transform);
             for (FTransform& T : W.Solved) MoveBone(T);
             W.Tip=MovePoint(W.Tip);
-            if (ResolvedSettings.EnableFootGroundIK && W.bGroundReachable == false)
+            // Spine wave/roll carry the joints, not an existing world contact.
+            if (W.bLocked == false)
             {
-                W.Target=MovePoint(W.Target);
-                W.InitialTarget=W.Target;
+                const FVector beforeWorld = MeshWorld.TransformPosition(W.Target);
+                FVector movedWorld = MeshWorld.TransformPosition(MovePoint(W.Target));
+                movedWorld.Z = FMath::Lerp(movedWorld.Z, beforeWorld.Z, W.GroundIKAlpha);
+                W.Target = MeshWorld.InverseTransformPosition(movedWorld);
             }
+            else
+            {
+                W.Target = MeshWorld.InverseTransformPosition(FootPlants[I].Anchor);
+            }
+            W.InitialTarget = W.Target;
             W.Forward=Q.RotateVector(W.Forward).GetSafeNormal();
+            W.Up=Q.RotateVector(W.Up).GetSafeNormal();
             HipPositions[I]=MovePoint(HipPositions[I]); BodyPositions[I]=After.GetTranslation();
         }
     }
@@ -1621,36 +3262,60 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
     {
         FPendingLeg& W = Pending[I];
         if (!W.bSolve) return;
-        const double reachRatio = ResolvedSettings.EnableFootGroundIK
-            ? FMath::Lerp(1.0, 0.98, W.GroundIKAlpha) : 0.98;
-        const double R = FMath::Max(0.0, W.Reach * reachRatio);
-        const FVector Before = W.Target;
-        FVector D = W.Target - HipPositions[I];
-        D.Z = FMath::Clamp(D.Z, -R, R);
-        const double XYLimit = FMath::Sqrt(FMath::Max(0.0, R*R-D.Z*D.Z));
-        const double XY = D.Size2D();
-        if (XY > XYLimit && XY > UE_SMALL_NUMBER)
-        { D.X *= XYLimit / XY; D.Y *= XYLimit / XY; }
-        W.Target = HipPositions[I] + D;
-        const double Correction = FVector::Dist(Before, W.Target);
-        DebugFootReachCorrection = FMath::Max(DebugFootReachCorrection, Correction);
-        // Release an unreachable planted anchor before separation, so the
-        // other foot is not forced to compensate for an invalid contact.
-        if (W.bPlanted && Correction > 0.5)
+        const double reachRatio = W.bLocked ? 0.985 : (bDynamic && W.bResting ? 0.90 : 0.98);
+        const double swingRatio = FMath::Clamp(static_cast<double>(ResolvedSettings.SwingReachRatio), 0.70, 1.0);
+        double radius = FMath::Max(0.0, W.Reach * (W.bSwing && W.bLocked == false ? FMath::Min(reachRatio, swingRatio) : reachRatio));
+        const FVector before = W.Target;
+        if (W.bLocked)
         {
-            W.bPlanted = false;
-            W.bReachReleased = true;
+            // Only an actually unreachable contact may slide. Project onto
+            // physical reach, retaining ground height whenever possible.
+            radius = FMath::Max(W.MinReach, radius);
+            const FVector vertical = MeshWorld.InverseTransformVectorNoScale(FVector::UpVector).GetSafeNormal();
+            W.Target = LimitFreeFootReach(W.Target, HipPositions[I], vertical, W.MinReach, radius);
         }
+        else if (W.bSwing || (bDynamic && W.bResting))
+        {
+            radius = FMath::Max(W.MinReach, radius);
+            const FVector vertical = bDynamic && W.bResting
+                ? MeshWorld.InverseTransformVectorNoScale(FVector::UpVector).GetSafeNormal() : W.Up;
+            W.Target = LimitFreeFootReach(W.Target, HipPositions[I], vertical, W.MinReach, radius);
+        }
+        FVector delta = W.Target - HipPositions[I];
+        const double distance = delta.Size();
+        const double minRadius = FMath::Min(W.MinReach, radius);
+        if (distance > radius && distance > UE_SMALL_NUMBER)
+        {
+            delta *= radius/distance;
+        }
+        else if (distance < minRadius)
+        {
+            FVector direction = delta.GetSafeNormal();
+            if (direction.IsNearlyZero())
+            {
+                direction = (W.Tip - HipPositions[I]).GetSafeNormal();
+                if (direction.IsNearlyZero()) direction = FVector::ForwardVector;
+            }
+            delta = direction*minRadius;
+        }
+        W.Target = HipPositions[I] + delta;
+        if (W.bLocked)
+        {
+            // Commit only the minimal geometric correction. Holding the old
+            // impossible anchor would cause a rubber-band return next frame.
+            if (FVector::DistSquared(before, W.Target) > 1.e-8)
+            {
+                FootPlants[I].Anchor = MeshWorld.TransformPosition(W.Target);
+            }
+            FootRequests[I] = FootPlants[I].Anchor;
+        }
+        DebugFootReachCorrection = FMath::Max(DebugFootReachCorrection, FVector::Dist(before, W.Target));
     };
     for (int32 I=0; I<Pending.Num(); ++I) ClampReach(I);
     const double Separation = FMath::Clamp(static_cast<double>(ResolvedSettings.SeparationStrength),0.0,1.0);
     auto PairAxis = [&](int32 I, int32 J, FVector& Axis, double& MinGap)
     {
         if (!Pending[I].bSolve || !Pending[J].bSolve) return false;
-        // Do not drag a fading or airborne leg through neighbour projection.
-        if (ResolvedSettings.EnableFootGroundIK &&
-            (!Pending[I].bGroundReachable || !Pending[J].bGroundReachable ||
-             Pending[I].GroundIKAlpha < 1.0 || Pending[J].GroundIKAlpha < 1.0)) return false;
         FVector D = HipPositions[I]-HipPositions[J];
         D.Z = 0.0;
         const double Gap = D.Size();
@@ -1659,10 +3324,15 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         // Keep at least half of the actual local hip spacing. Scale with
         // compression rather than imposing a fixed maximum stride per foot.
         MinGap = Gap * 0.75 * Separation;
+        if (bDynamic && (Pending[I].bResting || Pending[J].bResting))
+        {
+            // Any neighboring pose-hold may meet a walking foot. Do not
+            // partition by PairIndex or force targets together.
+            MinGap *= 0.06;
+        }
         return true;
     };
-    // Alternating sweeps reduce head/tail bias. Protect planted contacts;
-    // if both are planted, only reach safety can move them this frame.
+    // Alternating sweeps reduce head/tail bias; locked endpoints never separate.
     for (int32 Pass=0; Pass<12 && Separation>0.0; ++Pass)
     {
         for (int32 K=0; K<Legs.Num(); ++K)
@@ -1675,11 +3345,12 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             FPendingLeg& A = Pending[I]; FPendingLeg& B = Pending[J];
             const double Deficit = MinGap - FVector::DotProduct(A.Target-B.Target,Axis);
             if (Deficit <= 0.01) continue;
-            const double WA = A.bPlanted ? 0.0 : 1.0;
-            const double WB = B.bPlanted ? 0.0 : 1.0;
-            if (WA+WB <= 0.0) continue;
-            A.Target += Axis*(Deficit*WA/(WA+WB));
-            B.Target -= Axis*(Deficit*WB/(WA+WB));
+            if (A.bLocked && B.bLocked) continue;
+            const double shareA = A.bLocked ? 0.0 : (B.bLocked ? 1.0
+                : (A.bResting == B.bResting ? 0.5
+                    : (bDynamic ? (A.bResting ? 0.85 : 0.15) : (A.bResting ? 0.15 : 0.85))));
+            A.Target += Axis*(Deficit*shareA);
+            B.Target -= Axis*(Deficit*(1.0-shareA));
             ClampReach(I); ClampReach(J);
         }
     }
@@ -1704,35 +3375,39 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         {
             const FVector TargetWorld = MeshWorld.TransformPosition(Work.Target);
             FootDebugTargets[I] = TargetWorld;
-            if (Work.bPlantMode && Work.GroundIKAlpha >= 1.0)
+            FFootPlantState& plant = FootPlants[I];
+            if (Work.bLockCandidate)
             {
-                FFootPlantState& Plant = FootPlants[I];
-                Plant.LastTarget = TargetWorld;
-                if (!Work.bSwing)
-                {
-                    // Commit corrected landing once; do not drag a valid anchor
-                    // along with the body during normal stance.
-                    if (Work.bReachReleased) Plant.bValid = false;
-                    else if (!Work.bPlanted) Plant.Anchor = TargetWorld;
-                    else if (FVector::DistSquared(Work.InitialTarget,Work.Target)>0.25)
-                        Plant.bValid = false;
-                    else ++DebugPlantedFeet;
-                }
+                // Capture the final reachable touchdown after body transport
+                // and neighbour separation, not a premature forecast point.
+                plant.Anchor = TargetWorld;
+                plant.bIsAnchorLocked = true;
+                plant.AnchorMissTime = 0.0;
+                Work.bLocked = true;
+                FootRequests[I] = plant.Anchor;
             }
-            else if (ResolvedSettings.EnableFootGroundIK == false)
+            if (Work.bLocked)
             {
-                FootRequests[I].X = TargetWorld.X;
-                FootRequests[I].Y = TargetWorld.Y;
+                ++DebugPlantedFeet;
+                SolveLockedLegIK(Solved, Work.Tip, Work.Target);
             }
-            SolveLegIK(Solved, Work.Tip, Work.Target, Work.Forward, Work.JointCorridor);
+            else
+            {
+                SolveLegIK(Solved, Work.Tip, Work.Target, Work.Forward, Work.JointCorridor);
+            }
             DebugIKError = FMath::Max(DebugIKError,FVector::Dist(Work.Tip,Work.Target));
         }
         const double DebugTipLength = FVector::Dist(Solved[jointCount - 2].GetTranslation(),Solved.Last().GetTranslation()) * FMath::Clamp(static_cast<double>(ResolvedSettings.TipLengthRatio),0.1,2.0);
         FootDebugActual[I] = MeshWorld.TransformPosition(Solved.Last().GetTranslation()+Solved.Last().TransformVectorNoScale(Leg.TerminalAxisLocal).GetSafeNormal()*DebugTipLength);
+        FootPlants[I].LastActualFootWorld = FootDebugActual[I];
+        FootPlants[I].bHasActualFoot = true;
+        if (Work.bLocked)
+        {
+            DebugFootLockError = FMath::Max(DebugFootLockError, FVector::Dist(FootDebugActual[I], FootPlants[I].Anchor));
+        }
         if (Work.bSolve == false)
         {
-            // No contact and no residual correction: exactly the FK pose.
-            // Keep the prospective query alive for automatic reacquisition.
+            // No procedural solve: exact FK pose.
             FootDebugTargets[I] = FootDebugActual[I];
         }
         if (WalkWeight <= UE_SMALL_NUMBER && !ResolvedSettings.EnableFootGroundIK)
@@ -1748,6 +3423,122 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             OutBoneTransforms.Add(FBoneTransform(Leg.Bones[Joint], Solved[Joint - 1]));
         }
     }
+}
+
+void FKMAnimNode_SegmentLeg::SolveLockedLegIK(TArray<FTransform, TInlineAllocator<8>>& solved, FVector& tip, const FVector& target) const
+{
+    const int32 count = solved.Num();
+    if (count < 2)
+    {
+        return;
+    }
+    TArray<FVector, TInlineAllocator<9>> original;
+    TArray<FVector, TInlineAllocator<9>> points;
+    TArray<double, TInlineAllocator<9>> lengths, suffixMax, suffixMin;
+    original.SetNum(count + 1);
+    lengths.SetNum(count);
+    suffixMax.Init(0.0, count + 1);
+    suffixMin.Init(0.0, count + 1);
+    for (int32 index = 0; index < count; ++index)
+    {
+        original[index] = solved[index].GetTranslation();
+    }
+    original[count] = tip;
+    points = original;
+    double longest = 0.0;
+    for (int32 index = count - 1; index >= 0; --index)
+    {
+        lengths[index] = FVector::Dist(original[index], original[index + 1]);
+        suffixMax[index] = suffixMax[index + 1] + lengths[index];
+        longest = FMath::Max(longest, lengths[index]);
+        suffixMin[index] = FMath::Max(0.0, 2.0*longest - suffixMax[index]);
+    }
+    const FVector root = original[0];
+    FVector direction = (target - root).GetSafeNormal();
+    if (direction.IsNearlyZero())
+    {
+        direction = (tip - root).GetSafeNormal();
+        if (direction.IsNearlyZero()) direction = FVector::ForwardVector;
+    }
+    const double distance = FVector::Dist(target, root);
+    const double radius = FMath::Clamp(distance, suffixMin[0], suffixMax[0]);
+    const FVector goal = FMath::Abs(distance - radius) <= 1.e-6 ? target : root + direction*radius;
+    auto Direction = [](const FVector& delta, const FVector& fallback)
+    {
+        const FVector normalized = delta.GetSafeNormal();
+        return normalized.IsNearlyZero() ? fallback.GetSafeNormal() : normalized;
+    };
+    // FABRIK preserves the current bend as its seed and ignores the swing
+    // corridor for a contact. Fixed root and fixed endpoint are the constraints.
+    constexpr double tolerance = 0.025;
+    const int32 iterations = FMath::Clamp(ResolvedSettings.FootLockIKIterations, 1, 64);
+    for (int32 iter = 0; iter < iterations && FVector::DistSquared(points[count], goal) > FMath::Square(tolerance); ++iter)
+    {
+        points[count] = goal;
+        for (int32 index = count - 1; index >= 0; --index)
+        {
+            points[index] = points[index + 1] + Direction(points[index] - points[index + 1], original[index] - original[index + 1])*lengths[index];
+        }
+        points[0] = root;
+        for (int32 index = 0; index < count; ++index)
+        {
+            points[index + 1] = points[index] + Direction(points[index + 1] - points[index], original[index + 1] - original[index])*lengths[index];
+        }
+    }
+    if (FVector::DistSquared(points[count], goal) > FMath::Square(tolerance))
+    {
+        // Near full extension or a singular bend, iterative convergence can
+        // be slow. Construct a feasible triangle at each joint, keeping the
+        // remaining chain inside its exact radial reach interval. No stretching.
+        const TArray<FVector, TInlineAllocator<9>> preferred = points;
+        points[0] = root;
+        for (int32 index = 0; index < count - 1; ++index)
+        {
+            const FVector toGoal = goal - points[index];
+            const double d = toGoal.Size();
+            const double length = lengths[index];
+            if (length <= UE_SMALL_NUMBER)
+            {
+                points[index + 1] = points[index];
+                continue;
+            }
+            if (d <= UE_SMALL_NUMBER)
+            {
+                FVector bend = Direction(preferred[index + 1] - points[index], original[index + 1] - original[index]);
+                if (bend.IsNearlyZero()) bend = FVector::ForwardVector;
+                points[index + 1] = points[index] + bend*length;
+                continue;
+            }
+            const FVector axis = toGoal/d;
+            const double low = FMath::Max(FMath::Abs(d - length), suffixMin[index + 1]);
+            const double high = FMath::Min(d + length, suffixMax[index + 1]);
+            const double remaining = FMath::Clamp(FVector::Dist(preferred[index + 1], goal), FMath::Min(low, high), high);
+            const double cosine = FMath::Clamp((d*d + length*length - remaining*remaining)/(2.0*d*length), -1.0, 1.0);
+            FVector perpendicular = SafePlaneDirection(preferred[index + 1] - points[index], axis, original[index + 1] - original[index]);
+            if (perpendicular.IsNearlyZero())
+            {
+                const FVector basis = FMath::Abs(axis.Z) < 0.9 ? FVector::UpVector : FVector::ForwardVector;
+                perpendicular = FVector::CrossProduct(axis, basis).GetSafeNormal();
+            }
+            const double sine = FMath::Sqrt(FMath::Max(0.0, 1.0 - cosine*cosine));
+            points[index + 1] = points[index] + (axis*cosine + perpendicular*sine)*length;
+        }
+        points[count] = goal;
+    }
+    // Transport each original rotation to its solved outgoing direction.
+    // Keep signed scale untouched, and never translate the root of the chain.
+    for (int32 index = 0; index < count; ++index)
+    {
+        const FVector before = (original[index + 1] - original[index]).GetSafeNormal();
+        const FVector after = (points[index + 1] - points[index]).GetSafeNormal();
+        if (!before.IsNearlyZero() && !after.IsNearlyZero())
+        {
+            const FQuat rotation = FQuat::FindBetweenNormals(before, after).GetNormalized();
+            solved[index].SetRotation((rotation*solved[index].GetRotation()).GetNormalized());
+        }
+        solved[index].SetTranslation(points[index]);
+    }
+    tip = points[count];
 }
 
 void FKMAnimNode_SegmentLeg::SolveLegIK(TArray<FTransform, TInlineAllocator<8>>& Solved, FVector& Tip, const FVector& Target,
@@ -1830,10 +3621,10 @@ void FKMAnimNode_SegmentLeg::GatherDebugData(FNodeDebugData& DebugData)
         EffectiveWalkFrequency);
     Line += FString::Printf(TEXT(" [Resolved Freq %.2f Stride %.1f Step %.1f Stance %.2f Waves %.2f Extension %.2f]"),
         ResolvedSettings.WalkFrequency, ResolvedSettings.StrideLength, ResolvedSettings.StepHeight,
-        1.0 - GetSwingFraction(ResolvedSettings), ResolvedSettings.BodyWaveCycles, ResolvedSettings.LegExtensionRatio);
+        IsHeavyCoordinatedTiming() ? GetHeavyStanceGoal() : 1.0 - GetSwingFraction(ResolvedSettings), ResolvedSettings.BodyWaveCycles, ResolvedSettings.LegExtensionRatio);
     Line += FString::Printf(TEXT(" [Alternating %s SidePhase %.1f deg RefSpeed %.1f MaxHz %.2f Cycle %.3fs]"),
-        IsHeavyIndependentTiming() ? TEXT("SOFT") : (ResolvedSettings.StrictAlternatingGait ? TEXT("ON") : TEXT("OFF")),
-        ResolvedSettings.StrictAlternatingGait ? 180.0 : static_cast<double>(ResolvedSettings.LeftRightPhaseOffset),
+        IsHeavyCoordinatedTiming() ? TEXT("COORDINATED") : (IsHeavyIndependentTiming() ? TEXT("SOFT") : (ResolvedSettings.StrictAlternatingGait ? TEXT("ON") : TEXT("OFF"))),
+        (IsHeavyCoordinatedTiming() || ResolvedSettings.StrictAlternatingGait) ? 180.0 : static_cast<double>(ResolvedSettings.LeftRightPhaseOffset),
         ResolvedSettings.ReferenceMoveSpeed, ResolvedSettings.MaxWalkFrequency,
         EffectiveWalkFrequency > UE_SMALL_NUMBER ? 1.0 / EffectiveWalkFrequency : 0.0);
     Line += FString::Printf(TEXT(" [TargetTravel Max Requested %.1f Applied %.1f Lift %.1f IKError %.1f]"),
@@ -1853,6 +3644,37 @@ void FKMAnimNode_SegmentLeg::GatherDebugData(FNodeDebugData& DebugData)
         }
         Line += FString::Printf(TEXT(" [Heavy Shape Stride %.2f-%.2f Lift %.2f-%.2f High %d/%d]"),
             minStride, maxStride, minHeight, maxHeight, highSteps, OrganicSteps.Num());
+    }
+    if (IsHeavyCoordinatedTiming() == true && OrganicSteps.IsEmpty() == false)
+    {
+        double minStance = 1.0, maxStance = 0.0;
+        double minRate = TNumericLimits<double>::Max(), maxRate = 0.0;
+        int32 stanceCount = 0, bothReachPairs = 0;
+        for (int32 index = 0; index < OrganicSteps.Num(); ++index)
+        {
+            const FOrganicStep& step = OrganicSteps[index];
+            minStance = FMath::Min(minStance, 1.0 - step.Swing);
+            maxStance = FMath::Max(maxStance, 1.0 - step.Swing);
+            minRate = FMath::Min(minRate, step.Rate);
+            maxRate = FMath::Max(maxRate, step.Rate);
+            stanceCount += step.Phase >= step.Swing ? 1 : 0;
+            const int32 opposite = Legs[index].Opposite;
+            if (Legs[index].bLeft == true && OrganicSteps.IsValidIndex(opposite) == true)
+            {
+                const FOrganicStep& other = OrganicSteps[opposite];
+                const double reach = PolishedHeavyReach(step.Phase/step.Swing, step.Swing, ResolvedSettings.RecoverySmoothness);
+                const double otherReach = PolishedHeavyReach(other.Phase/other.Swing, other.Swing, ResolvedSettings.RecoverySmoothness);
+                if (step.Phase < step.Swing && other.Phase < other.Swing
+                    && reach > 0.0 && reach < 1.0 && otherReach > 0.0 && otherReach < 1.0)
+                {
+                    ++bothReachPairs;
+                }
+            }
+        }
+        Line += FString::Printf(TEXT(" [Heavy Coordinated %s Hz %.2f-%.2f StanceRatio %.2f-%.2f ScheduledStance %d/%d BothReachPairs %d]"),
+            ResolvedSettings.HeavyTailToHeadWave ? TEXT("TailToHead") : TEXT("HeadToTail"),
+            minRate*EffectiveWalkFrequency, maxRate*EffectiveWalkFrequency,
+            minStance, maxStance, stanceCount, OrganicSteps.Num(), bothReachPairs);
     }
     if (IsHeavyIndependentTiming() == true && OrganicSteps.IsEmpty() == false)
     {
@@ -1885,8 +3707,21 @@ void FKMAnimNode_SegmentLeg::GatherDebugData(FNodeDebugData& DebugData)
             minRate*EffectiveWalkFrequency, maxRate*EffectiveWalkFrequency,
             minStance, maxStance, swingCount, OrganicSteps.Num(), hoverCount, bothSwingPairs);
     }
-    Line += TEXT(" [FootTrajectory CCD]");
-    Line += FString::Printf(TEXT(" [Planted %d/%d]"), DebugPlantedFeet, Legs.Num());
+    if (IsHeavyCoordinatedTiming() && ResolvedSettings.EnableAlternatingSegmentGait)
+    {
+        Line += FString::Printf(TEXT(" [SegmentPhase %.1f deg Variation %.2f]"),
+            static_cast<double>(ResolvedSettings.SegmentPhaseOffset)*360.0, ResolvedSettings.SegmentPhaseVariation);
+    }
+    Line += TEXT(" [V3.31 NominalGait / StanceLock / DynamicPoseHold / RestCluster]");
+    Line += FString::Printf(TEXT(" [RestCluster %s Pairs %d Triples %d]"),
+        ResolvedSettings.bIsRestClusteringEnabled ? TEXT("ON") : TEXT("OFF"),
+        DebugRestClusterPairs, DebugRestClusterTriples);
+    Line += FString::Printf(TEXT(" [NearbyPairs %d BudgetDeficit %d Handoffs %d]"),
+        DebugFootprintGroups, DebugGroupWaiting, DebugGroupHandoffs);
+    Line += FString::Printf(TEXT(" [FootLock %d/%d ErrorWorld %.3f Releases %d]"),
+        DebugPlantedFeet, Legs.Num(), DebugFootLockError, DebugFootLockReleased);
+    Line += FString::Printf(TEXT(" [Participation Target %d Active %d Resting %d Waking %d]"),
+        DebugParticipationTarget, DebugParticipationActive, DebugParticipationResting, DebugParticipationWaking);
     int32 Counts[6]={};
     for (const FOrganicStep& S : OrganicSteps) ++Counts[static_cast<int32>(S.Stage)];
     Line += FString::Printf(TEXT(" [Organic Release %d Fold %d Reach %d Plant %d Load %d Push %d]"), Counts[0],Counts[1],Counts[2],Counts[3],Counts[4],Counts[5]);
