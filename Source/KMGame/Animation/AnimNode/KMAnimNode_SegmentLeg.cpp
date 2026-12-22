@@ -164,6 +164,23 @@ namespace
         return Smoother01((value - a)/FMath::Max(1.e-6, b - a));
     }
 
+    // Independent first-step recovery: lift before moving the horizontal
+    // target, then converge continuously to the ordinary moving gait.
+    double GetRestHandoffWakeAlpha(double progress)
+    {
+        return SmoothRange(0.18, 0.92, progress);
+    }
+
+    double GetRestHandoffWakeLift(double progress)
+    {
+        return SmoothRange(0.0, 0.30, progress)*(1.0-SmoothRange(0.58, 1.0, progress));
+    }
+
+    double GetRestHandoffSeparationAlpha(double progress)
+    {
+        return SmoothRange(0.20, 0.90, progress);
+    }
+
     double PolishedHeavyReach(double progress, double swing, double smoothness)
     {
         // Retain a concentrated central reach, but ease out of the rear
@@ -438,6 +455,10 @@ void FKMAnimNode_SegmentLeg::Initialize_AnyThread(const FAnimationInitializeCont
     DebugRequestedTravel = DebugAppliedTravel = DebugLiftHeight = DebugIKError = 0.0;
     EffectiveMoveSpeed = 0.f;
     FootPlants.Reset(); BodyReactions.Reset(); OrganicSteps.Reset(); RuntimeSteps.Reset();
+    NextRestClusterReleaseGroupId = 1;
+    DebugRestClusterReleasePending = DebugRestClusterReleased = 0;
+    DebugRestClusterPoseHolding = DebugRestClusterPoseReleasing = DebugRestClusterPoseReleased = 0;
+    DebugRestEncounterWakes = DebugRestTimeoutWakes = DebugRestHandoffDeferred = 0;
     ParticipationLowSupportTime = 0.0;
     ResetFootprints(); FootprintTime = 0.0;
     WalkPhase = 0.0;
@@ -873,9 +894,13 @@ void FKMAnimNode_SegmentLeg::UpdateOrganicSteps(double advance, bool bFreeze)
                 plant.bIsClusterHolding = false;
                 plant.bIsParticipationResting = false;
                 plant.bIsParticipationWaking = false;
+                plant.bIsRestHandoffWake = false;
+                plant.bHasEncounterSample = false;
+                plant.bHasPreviousActualFoot = false;
                 plant.bParticipationWakePending = false;
                 plant.bParticipationStartValid = false;
                 plant.RestClusterOffsetBodyLocal = FVector::ZeroVector;
+                plant.ResetRestClusterRelease();
                 plant.ParticipationAge = 0.0;
                 plant.bParticipationHasNominalPhase = false;
                 plant.bParticipationWasNominalSwing = false;
@@ -1621,6 +1646,20 @@ bool FKMAnimNode_SegmentLeg::IsDynamicParticipationEnabled() const
         && ResolvedSettings.EnableWalking && ResolvedSettings.LegParticipationRatio < 0.999f;
 }
 
+bool FKMAnimNode_SegmentLeg::IsRestClusterTimedReleaseEnabled() const
+{
+    return IsDynamicParticipationEnabled() == true
+        && ResolvedSettings.bIsRestClusteringEnabled == true
+        && ResolvedSettings.bIsRestClusterTimedReleaseEnabled == true
+        && ResolvedSettings.RestClusterStrength > UE_SMALL_NUMBER;
+}
+
+bool FKMAnimNode_SegmentLeg::IsRestHandoffEnabled() const
+{
+    return IsRestClusterTimedReleaseEnabled() == true
+        && ResolvedSettings.bIsRestHandoffEnabled == true;
+}
+
 void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
 {
     const int32 count = Legs.Num();
@@ -1634,6 +1673,16 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
     const int32 desired = bEnabled
         ? FMath::Clamp(FMath::RoundToInt(static_cast<double>(count)*ratio), FMath::Min(3, count), count) : count;
     DebugParticipationTarget = desired;
+    const bool bTimedRelease = bEnabled && IsRestClusterTimedReleaseEnabled() && desired < count;
+    const bool bRestHandoff = bTimedRelease && IsRestHandoffEnabled();
+    const double encounterRatio = FMath::Clamp(static_cast<double>(ResolvedSettings.RestEncounterDistanceRatio), 0.10, 0.80);
+    const double maxRestHold = FMath::Clamp(static_cast<double>(ResolvedSettings.RestMaxHoldTime), 0.05, 1.0);
+    // Permit a tiny exchange reserve, not an uncontrolled mass wake.
+    const int32 maxHandoffActive = FMath::Min(count, desired+FMath::Clamp(FMath::CeilToInt(count*0.05), 1, 2));
+    const int32 maxConcurrentWakes = FMath::Clamp(FMath::CeilToInt(count*0.10), 1, 3);
+    const double clusterReleaseInterval = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterReleaseInterval), 0.0, 0.20);
+    DebugRestClusterReleased = 0;
+    DebugRestEncounterWakes = DebugRestTimeoutWakes = DebugRestHandoffDeferred = 0;
     int32 activeCount = 0;
     int32 wakingCount = 0;
     int32 activeSide[2] = {0, 0};
@@ -1645,9 +1694,21 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
         const int32 side = Legs[index].bLeft ? 0 : 1;
         ++totalSide[side];
         plant.ParticipationAge = FMath::Min(60.0, plant.ParticipationAge + dt);
+        if (bTimedRelease == false || plant.bIsParticipationResting == false || plant.bParticipationStartValid == false)
+        {
+            plant.ResetRestClusterRelease();
+        }
+        else if (plant.RestClusterReleaseGroupId != 0)
+        {
+            plant.RestClusterReleaseDelay = FMath::Max(0.0, plant.RestClusterReleaseDelay-dt);
+            // The legacy visual-release clock remains independent; the
+            // handoff mode instead waits for actual participation release.
+            plant.RestClusterPoseReleaseRemaining = FMath::Max(-1.0, plant.RestClusterPoseReleaseRemaining-dt);
+        }
         if (plant.bIsParticipationWaking && plant.ParticipationAge >= plant.ParticipationWakeDuration)
         {
             plant.bIsParticipationWaking = false;
+            plant.bIsRestHandoffWake = false;
             plant.bParticipationStartValid = false;
             plant.ParticipationAge = 0.0;
         }
@@ -1662,8 +1723,24 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
     auto Wake = [&](int32 index)
     {
         FFootPlantState& plant = FootPlants[index];
+        // Advance the staggered group schedule on an actual wake.
+        // The legacy independent visual timer is not postponed.
+        if (bTimedRelease == true && plant.RestClusterReleaseGroupId != 0)
+        {
+            const uint64 groupId = plant.RestClusterReleaseGroupId;
+            plant.ResetRestClusterRelease();
+            for (FFootPlantState& other : FootPlants)
+            {
+                if (other.RestClusterReleaseGroupId != groupId || other.bIsParticipationResting == false)
+                    continue;
+                other.bIsRestClusterReleaseStarted = true;
+                other.RestClusterReleaseDelay = clusterReleaseInterval;
+            }
+            ++DebugRestClusterReleased;
+        }
         plant.bIsParticipationResting = false;
         plant.bIsParticipationWaking = plant.bParticipationStartValid;
+        plant.bIsRestHandoffWake = false;
         plant.ParticipationAge = 0.0;
         plant.ParticipationWakeDuration = FMath::Clamp(0.45/FMath::Max(0.1, EffectiveWalkFrequency), 0.10, 0.24);
         ++activeCount;
@@ -1740,17 +1817,51 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
             return 1.0 - FMath::SmoothStep(gap*0.10, gap*0.80, distance);
         };
 
-        // Pick a locally useful resting leg at its own toe-off. Actual
-        // neighboring contact, age, bend compression and side load are
-        // priorities, not per-frame random movement.
+        auto EncounterScore = [&](int32 index, int32 other)
+        {
+            if (bRestHandoff == false || FootPlants.IsValidIndex(other) == false) return 0.0;
+            const FFootPlantState& resting = FootPlants[index];
+            const FFootPlantState& moving = FootPlants[other];
+            const FOrganicStep& step = OrganicSteps[other];
+            // Same-side neighboring legs only. A late swing or an actual
+            // supporting contact may hand off; another rest/wake cannot.
+            if (moving.bIsParticipationResting == true || moving.bIsParticipationWaking == true
+                || resting.bHasActualFoot == false || moving.bHasActualFoot == false
+                || (bNeedsGround && (resting.bGroundReachable == false || moving.bGroundReachable == false))) return 0.0;
+            const bool bLateSwing = step.Phase < step.Swing
+                && step.Phase >= step.Swing*0.65;
+            if (IsSupporting(other) == false && bLateSwing == false) return 0.0;
+            const double gap = FMath::Max(resting.ParticipationHipGapWorld, moving.ParticipationHipGapWorld);
+            if (gap <= UE_SMALL_NUMBER) return 0.0;
+            const double distance = FVector::Dist(resting.LastActualFootWorld, moving.LastActualFootWorld);
+            if (distance > gap*encounterRatio) return 0.0;
+            const bool bSamplesValid = resting.bHasPreviousActualFoot && moving.bHasPreviousActualFoot;
+            const double previousDistance = bSamplesValid
+                ? FVector::Dist(resting.PreviousActualFootWorld, moving.PreviousActualFootWorld) : distance;
+            const bool bApproaching = bSamplesValid
+                && previousDistance-distance > gap*FMath::Max(0.001, dt*0.08);
+            // Very close actual endpoints can hand off even if the closing
+            // motion happened between the sampled evaluations.
+            const bool bVeryClose = distance <= gap*0.12;
+            if (bApproaching == false && bVeryClose == false) return 0.0;
+            return 1.0+(1.0-FMath::Clamp(distance/(gap*encounterRatio), 0.0, 1.0));
+        };
+
+        // Preserve ordinary toe-off selection, with a bounded immediate
+        // recovery path for encounter/timeout. Nominal clocks never reset.
         int32 wakeIndex = INDEX_NONE;
+        int32 wakePriority = -1;
+        int32 encounterDonor = INDEX_NONE;
+        bool bWakeWithHandoff = false;
+        bool bWakeByEncounter = false;
         double wakeScore = -TNumericLimits<double>::Max();
         for (int32 index = 0; index < count; ++index)
         {
             const FFootPlantState& plant = FootPlants[index];
             const FKMSegmentLegRuntime& leg = Legs[index];
-            if (plant.bIsParticipationResting == false || CanStartSwing(index) == false
-                || plant.ParticipationAge < FMath::Clamp(cycleTime*0.30, 0.06, 0.20)) continue;
+            if (plant.bIsParticipationResting == false) continue;
+            const bool bNominalEligible = CanStartSwing(index)
+                && plant.ParticipationAge >= FMath::Clamp(cycleTime*0.30, 0.06, 0.20);
             const int32 side = leg.bLeft ? 0 : 1;
             const int32 front = leg.Neighbors[0], rear = leg.Neighbors[1];
             const bool bGroundLost = bNeedsGround && plant.bGroundReachable == false;
@@ -1761,24 +1872,61 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
             const double ageGoal = FMath::Lerp(1.0, 2.0, 0.5 + 0.5*HeavyCycleNoise(
                 leg.PairIndex, OrganicSteps[index].Serial, leg.bLeft ? 50u : 51u));
             const bool bUnderBudget = activeCount < desired;
-            const bool bRotate = activeCount == desired && wakingCount == 0
-                && ((bHandoff && ageCycles >= 0.65) || ageCycles >= ageGoal);
-            if (bUnderBudget == false && bRotate == false && bGroundLost == false && bTurn == false) continue;
+            const bool bClusterScheduled = bTimedRelease && plant.RestClusterReleaseGroupId != 0;
+            const bool bClusterReady = bClusterScheduled && plant.RestClusterReleaseDelay <= UE_SMALL_NUMBER;
+            const bool bReleaseInterval = bClusterScheduled && plant.bIsRestClusterReleaseStarted
+                && bClusterReady == false;
+            const double frontEncounter = EncounterScore(index, front);
+            const double rearEncounter = EncounterScore(index, rear);
+            const bool bEncounter = FMath::Max(frontEncounter, rearEncounter) > 0.0;
+            const int32 donor = bEncounter ? (frontEncounter >= rearEncounter ? front : rear) : INDEX_NONE;
+            const bool bMaxHoldExpired = bRestHandoff && plant.ParticipationAge >= maxRestHold;
+            const bool bTimeout = bRestHandoff && (bClusterReady || bMaxHoldExpired);
+            // A recently captured pose gets a brief stable interval. The
+            // actual encounter/timeout may start a recovery at any phase.
+            const bool bForcedRequest = bRestHandoff && plant.bParticipationStartValid
+                && plant.ParticipationAge >= 0.035 && bReleaseInterval == false
+                && (bEncounter || bTimeout);
+            const bool bForcedWake = bForcedRequest && activeCount < maxHandoffActive
+                && wakingCount < maxConcurrentWakes;
+            if (bForcedRequest == true && bForcedWake == false) ++DebugRestHandoffDeferred;
+            if (bNominalEligible == false && bForcedWake == false) continue;
+            if (bRestHandoff == true && bReleaseInterval == true && bGroundLost == false && bTurn == false) continue;
+            // Ordinary rotation still uses the original phase and budget.
+            const bool bRotate = activeCount == desired && wakingCount == 0 && bReleaseInterval == false
+                && ((bHandoff && ageCycles >= 0.65) || ageCycles >= ageGoal || bClusterReady);
+            if (bForcedWake == false && bUnderBudget == false && bRotate == false && bGroundLost == false && bTurn == false) continue;
             const double sideDeficit = ratio - static_cast<double>(activeSide[side])/FMath::Max(1, totalSide[side]);
             const double proximity = FMath::Max(ContactProximity(index, front), ContactProximity(index, rear));
             const double score = ageCycles + 2.0*sideDeficit + (bHandoff ? 0.8 : 0.0)
                 + 0.45*proximity + (IsResting(front) && IsResting(rear) ? 0.5 : 0.0)
-                + (bGroundLost ? 5.0 : 0.0) + (bTurn ? 2.0 : 0.0);
-            if (score > wakeScore)
+                + (bGroundLost ? 5.0 : 0.0) + (bTurn ? 2.0 : 0.0)
+                + (bClusterReady && bRotate ? 3.0 : 0.0);
+            // Prioritize overdue rests so continual encounters cannot starve
+            // them. Otherwise let an encounter lead the local role exchange.
+            const int32 priority = bForcedWake ? (bMaxHoldExpired ? 3 : (bEncounter ? 2 : 1)) : 0;
+            if (priority > wakePriority || (priority == wakePriority && score > wakeScore))
             {
+                wakePriority = priority;
                 wakeScore = score;
                 wakeIndex = index;
+                bWakeWithHandoff = bForcedWake;
+                bWakeByEncounter = bForcedWake && bEncounter;
+                encounterDonor = bWakeByEncounter ? donor : INDEX_NONE;
             }
         }
         if (wakeIndex != INDEX_NONE)
         {
             Wake(wakeIndex);
-            FootPlants[wakeIndex].ParticipationWakeDuration = FMath::Clamp(cycleTime*0.20, 0.035, 0.12);
+            FFootPlantState& wakePlant = FootPlants[wakeIndex];
+            wakePlant.ParticipationWakeDuration = FMath::Clamp(cycleTime*0.20, 0.035, 0.12);
+            if (bWakeWithHandoff == true && wakePlant.bIsParticipationWaking == true)
+            {
+                wakePlant.bIsRestHandoffWake = true;
+                wakePlant.ParticipationWakeDuration = FMath::Clamp(static_cast<double>(ResolvedSettings.RestWakeSwingTime), 0.04, 0.20);
+                if (bWakeByEncounter == true) ++DebugRestEncounterWakes;
+                else ++DebugRestTimeoutWakes;
+            }
             ++DebugGroupHandoffs;
         }
 
@@ -1787,6 +1935,16 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
         // Nearby same-side legs can naturally keep different stance angles.
         if (activeCount > desired)
         {
+            // During a recovery, keep at least one existing stance per side.
+            // A lifting leg has not accepted the load yet.
+            int32 supportingSide[2] = {0, 0};
+            if (bRestHandoff == true && wakingCount > 0)
+            {
+                for (int32 index = 0; index < count; ++index)
+                {
+                    if (IsSupporting(index) == true) ++supportingSide[Legs[index].bLeft ? 0 : 1];
+                }
+            }
             int32 restIndex = INDEX_NONE;
             double restScore = -TNumericLimits<double>::Max();
             for (int32 index = 0; index < count; ++index)
@@ -1798,7 +1956,8 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
                     || plant.ParticipationAge < FMath::Clamp(cycleTime*0.40, 0.08, 0.25)
                     || OrganicSteps[index].Phase < OrganicSteps[index].Swing
                     || (bNeedsGround && plant.bGroundReachable == false)
-                    || activeSide[side] <= 1 || IsCompressed(index)) continue;
+                    || activeSide[side] <= 1 || IsCompressed(index)
+                    || (bRestHandoff == true && wakingCount > 0 && supportingSide[side] <= 1)) continue;
                 const double progress = StanceProgress(index);
                 if (progress < 0.24 || progress > 0.87) continue;
                 const int32 front = leg.Neighbors[0], rear = leg.Neighbors[1];
@@ -1819,7 +1978,8 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
                 const double score = plant.ParticipationAge/FMath::Max(0.02, cycleTime)
                     + 1.3*proximity + 0.55*sideLoad - FMath::Abs(progress-phaseGoal)
                     + (IsSupporting(front) || IsSupporting(rear) ? 0.35 : 0.0)
-                    - (IsResting(leg.Opposite) ? 0.35 : 0.0);
+                    - (IsResting(leg.Opposite) ? 0.35 : 0.0)
+                    + (index == encounterDonor ? 4.0 : 0.0);
                 if (score > restScore)
                 {
                     restScore = score;
@@ -2431,6 +2591,9 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         double GroundIKAlpha = 0.0;
         bool bSwing = false;
         bool bResting = false;
+        // As the first recovery lifts, restore the normal neighbor gap
+        // gradually instead of forcing the clustered target apart at toe-off.
+        double HandoffSeparationAlpha = 1.0;
         bool bLocked = false;
         bool bLockCandidate = false;
         double Support = 0.0;
@@ -2461,11 +2624,31 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         const double strength = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterStrength), 0.0, 1.0);
         const bool bClusterEnabled = bDynamic && ResolvedSettings.bIsRestClusteringEnabled
             && strength > UE_SMALL_NUMBER;
+        const bool bTimedRelease = bClusterEnabled && IsRestClusterTimedReleaseEnabled();
+        const bool bRestHandoff = bTimedRelease && IsRestHandoffEnabled();
+        // Honor the user's maximum even if it is below the current minimum.
+        const double holdMax = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterHoldMaxTime), 0.0, 0.50);
+        const double holdMin = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterHoldMinTime), 0.0, holdMax);
+        const double releaseInterval = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterReleaseInterval), 0.0, 0.20);
+        const double releaseBlendTime = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterReleaseBlendTime), 0.01, 0.20);
         const double spacingRatio = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterSpacingRatio), 0.10, 1.0);
         const double blendTime = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterBlendTime), 0.03, 0.30);
         const double blend = 1.0 - FMath::Exp(-3.0*FMath::Clamp(TerrainDt, 0.0, 0.25)/blendTime);
         TArray<FVector, TInlineAllocator<32>> desiredOffsets;
         desiredOffsets.Init(FVector::ZeroVector, count);
+
+        // Snapshot group IDs before creating episodes. A released member
+        // cannot merge with a newly resting neighbor or re-arm its own timer.
+        // Keep the original episode connected for its unreleased members.
+        TArray<uint64, TInlineAllocator<32>> releaseGroups;
+        if (bTimedRelease == true)
+        {
+            releaseGroups.SetNum(count);
+            for (int32 index = 0; index < count; ++index)
+            {
+                releaseGroups[index] = FootPlants[index].RestClusterReleaseGroupId;
+            }
+        }
 
         auto IsClusterResting = [&](int32 index)
         {
@@ -2477,6 +2660,10 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         {
             if (IsClusterResting(front) == false || IsClusterResting(rear) == false
                 || Legs[front].Neighbors[1] != rear) return false;
+            if (bTimedRelease == true && releaseGroups[front] != releaseGroups[rear])
+            {
+                return false;
+            }
             const double refGap = Legs[front].RefGap[1];
             // On compressed inner turns let the original fold/IK own the pose.
             return refGap <= UE_SMALL_NUMBER
@@ -2558,17 +2745,110 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
                             desiredOffsets[index] = body.InverseTransformVector(MeshWorld.InverseTransformVector(axis*shift));
                         }
                     }
+                    if (bTimedRelease == true)
+                    {
+                        bool bNewEpisode = true;
+                        for (int32 k = 0; k < groupSize; ++k)
+                        {
+                            if (FootPlants[run[start+k]].RestClusterReleaseGroupId != 0)
+                            {
+                                bNewEpisode = false;
+                                break;
+                            }
+                        }
+                        if (bNewEpisode == true)
+                        {
+                            // Sample once per group. The visual clock starts
+                            // now, not after the formation blend or toe-off.
+                            const uint64 groupId = NextRestClusterReleaseGroupId++;
+                            const FKMSegmentLegRuntime& lead = Legs[groupFirst];
+                            const double noise = HeavyCycleNoise(lead.PairIndex, static_cast<uint32>(groupId),
+                                lead.bLeft ? 70u : 71u);
+                            const double hold = FMath::Lerp(holdMin, holdMax, 0.5+0.5*noise);
+                            for (int32 k = 0; k < groupSize; ++k)
+                            {
+                                FFootPlantState& member = FootPlants[run[start+k]];
+                                const int32 releaseOrder = (groupId & 1u) != 0 ? k : groupSize-1-k;
+                                member.RestClusterReleaseGroupId = groupId;
+                                member.RestClusterReleaseDelay = hold;
+                                member.bIsRestClusterReleaseStarted = false;
+                                member.RestClusterPoseReleaseRemaining = hold+releaseInterval*static_cast<double>(releaseOrder);
+                                member.bIsRestClusterPoseReleaseStarted = false;
+                                member.RestClusterPoseReleaseStartOffsetBodyLocal = FVector::ZeroVector;
+                            }
+                        }
+                    }
                     if (groupSize == 2) ++DebugRestClusterPairs;
                     else ++DebugRestClusterTriples;
                     start += groupSize;
                 }
             }
         }
+        DebugRestClusterReleasePending = 0;
+        DebugRestClusterPoseHolding = DebugRestClusterPoseReleasing = DebugRestClusterPoseReleased = 0;
         for (int32 index = 0; index < count; ++index)
         {
             FFootPlantState& plant = FootPlants[index];
             if (IsClusterResting(index) == true)
             {
+                if (bTimedRelease == true && plant.RestClusterReleaseGroupId != 0)
+                {
+                    ++DebugRestClusterReleasePending;
+                    if (bRestHandoff == true && plant.bIsRestClusterReleaseStarted == true)
+                    {
+                        // Keep remaining members' clustered stance until
+                        // their actual wake; do not slide the pose apart.
+                        bool bCompressed = false;
+                        for (int32 slot = 0; slot < 2; ++slot)
+                        {
+                            const int32 neighbor = Legs[index].Neighbors[slot];
+                            if (HipPositions.IsValidIndex(neighbor) && Legs[index].RefGap[slot] > UE_SMALL_NUMBER
+                                && FVector::Dist(HipPositions[index], HipPositions[neighbor]) < Legs[index].RefGap[slot]*0.72)
+                            {
+                                bCompressed = true;
+                                break;
+                            }
+                        }
+                        if (bCompressed == false)
+                        {
+                            ++DebugRestClusterPoseHolding;
+                            continue;
+                        }
+                        // In a compressed turn, retain the original fold/
+                        // separation safety by blending the offset away.
+                    }
+                    if (bRestHandoff == false && plant.RestClusterPoseReleaseRemaining <= UE_SMALL_NUMBER)
+                    {
+                        // Release the additional clustering offset immediately,
+                        // without waiting for any participation/gait condition.
+                        // Capture once and reach exact zero in finite time.
+                        if (plant.bIsRestClusterPoseReleaseStarted == false)
+                        {
+                            plant.bIsRestClusterPoseReleaseStarted = true;
+                            plant.RestClusterPoseReleaseStartOffsetBodyLocal = plant.RestClusterOffsetBodyLocal;
+                        }
+                        const double elapsed = FMath::Max(0.0, -plant.RestClusterPoseReleaseRemaining);
+                        const double progress = FMath::Clamp(elapsed/releaseBlendTime, 0.0, 1.0);
+                        if (elapsed+UE_SMALL_NUMBER >= releaseBlendTime)
+                        {
+                            plant.RestClusterOffsetBodyLocal = FVector::ZeroVector;
+                            // Latch completion; even editing the blend duration
+                            // during this rest must not resurrect the old offset.
+                            plant.RestClusterPoseReleaseRemaining = -1.0;
+                            ++DebugRestClusterPoseReleased;
+                        }
+                        else
+                        {
+                            plant.RestClusterOffsetBodyLocal =
+                                plant.RestClusterPoseReleaseStartOffsetBodyLocal*(1.0-Smoother01(progress));
+                            ++DebugRestClusterPoseReleasing;
+                        }
+                        // A finished visual episode stays finished until this
+                        // leg leaves participation rest, even if still adjacent.
+                        continue;
+                    }
+                    ++DebugRestClusterPoseHolding;
+                }
                 plant.RestClusterOffsetBodyLocal = FMath::Lerp(plant.RestClusterOffsetBodyLocal, desiredOffsets[index], blend);
             }
             else if (plant.bIsParticipationWaking == false || plant.bParticipationStartValid == false)
@@ -2646,8 +2926,16 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         const bool bCaptureRest = plant.bIsParticipationResting && plant.bParticipationStartValid == false;
         const bool bHold = plant.bParticipationStartValid
             && (plant.bIsParticipationResting || plant.bIsParticipationWaking);
+        const bool bRestHandoffWake = bHold && plant.bIsRestHandoffWake
+            && plant.bIsParticipationWaking && bRuntimeIdle == false;
+        const double wakeProgress = bHold
+            ? FMath::Clamp(plant.ParticipationAge/FMath::Max(0.01, plant.ParticipationWakeDuration), 0.0, 1.0)
+            : 1.0;
+        const double wakeLiftScale = FMath::Clamp(static_cast<double>(ResolvedSettings.RestWakeLiftScale), 0.10, 1.50);
+        const double wakeLift = bRestHandoffWake ? GetRestHandoffWakeLift(wakeProgress)*wakeLiftScale : 0.0;
         const double participationAlpha = bHold
-            ? (plant.bIsParticipationResting ? 0.0 : Smoother01(plant.ParticipationAge/FMath::Max(0.01, plant.ParticipationWakeDuration)))
+            ? (plant.bIsParticipationResting ? 0.0
+                : (bRestHandoffWake ? GetRestHandoffWakeAlpha(wakeProgress) : Smoother01(wakeProgress)))
             : 1.0;
         const double T = bRuntimeIdle ? 0.5
             : (bSwing ? GetSwingProgress(P/Swing, Step.HoverFraction) : (P-Swing)/(1.0-Swing));
@@ -2687,8 +2975,8 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         // toward the unmodified nominal seed without changing phase.
         const double poseSweep = bHold ? FMath::Lerp(plant.ParticipationHoldSweep, ShapeSweep, participationAlpha) : ShapeSweep;
         const double posePush = bHold ? FMath::Lerp(plant.ParticipationHoldPush, push*WalkWeight, participationAlpha) : push*WalkWeight;
-        const double poseLift = Lift*participationAlpha;
-        const double poseTuck = Tuck*participationAlpha;
+        const double poseLift = FMath::Max(Lift*participationAlpha, wakeLift);
+        const double poseTuck = FMath::Max(Tuck*participationAlpha, wakeLift*0.50);
         const double ShapeBend = bHeavyShape
             ? Step.Bend * FMath::Lerp(1.0, Step.Height, 0.65) : Step.Bend;
         const double FoldStyle = Preset == EKMSegmentLegPreset::Agile ? 1.0 : Preset == EKMSegmentLegPreset::Heavy ? 0.85 : Preset == EKMSegmentLegPreset::Crawling ? 0.30 : 0.60;
@@ -2907,6 +3195,18 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
                 }
                 proceduralWorld = FMath::Lerp(heldWorld, proceduralWorld, participationAlpha);
                 baseZ = FMath::Lerp(heldWorld.Z, baseZ, participationAlpha);
+                if (bRestHandoffWake == true)
+                {
+                    // The first recovery lifts the foot even if its nominal
+                    // clock happens to be in stance. Do not double an already
+                    // elevated swing. Ground correction still uses baseZ.
+                    const double wakeCapacity = FMath::Clamp(static_cast<double>(ResolvedSettings.StepHeight)*Reach/100.0,
+                        0.0, Reach*0.45)*HeightVariation*WalkWeight*Step.Height;
+                    const double extraLift = FMath::Max(0.0, wakeCapacity*wakeLift
+                        - LiftHeight*participationAlpha*FMath::Max(0.0, UpWorld.Z));
+                    proceduralWorld.Z += extraLift;
+                    DebugLiftHeight = FMath::Max(DebugLiftHeight, wakeCapacity*wakeLift);
+                }
             }
             // Capture a sustainable stance pose. Do not inherit a stretched
             // world anchor when transitioning from supporting to resting.
@@ -2925,7 +3225,7 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             // A PoseHold follows its own segment with terrain-height IK.
             // Actual supporting feet still hold their world anchor. During
             // stop, finish the waking blend before reacquiring idle lock.
-            const bool bWantsLock = bUseFootLock
+            const bool bWantsLock = bUseFootLock && bRestHandoffWake == false
                 && (plant.bIsParticipationResting || bSwing == false)
                 && (bDynamic == false || (plant.bIsParticipationResting == false
                     && plant.bIsParticipationWaking == false));
@@ -3073,14 +3373,15 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             // Roll/bob use phase-derived support only, never locked endpoints.
             const double contact = (ResolvedSettings.EnableFootGroundIK
                 ? (bGround ? plant.GroundIKAlpha : 0.0) : 1.0)
-                * (plant.bIsParticipationResting ? 0.0 : participationAlpha);
+                * (plant.bIsParticipationResting || bRestHandoffWake ? 0.0 : participationAlpha);
             Work.Contact = contact;
             Work.LiftCapacity = FMath::Clamp(static_cast<double>(ResolvedSettings.StepHeight)*Reach/100.0,0.0,Reach*0.45)*HeightVariation*(bHeavyShape ? Step.Height : 1.0);
             Work.Support = bSwing == false ? contact * FMath::SmoothStep(0.0,0.22,T)
                 * (1.0-FMath::SmoothStep(0.72,1.0,T)) : 0.0;
             Work.Impact = bSwing == false ? contact * FMath::Exp(-T*9.0) * FMath::SmoothStep(0.0,0.06,T) : 0.0;
             Work.bResting = plant.bIsParticipationResting;
-            Work.bSwing = bSwing && Work.bResting == false && participationAlpha > UE_SMALL_NUMBER;
+            Work.bSwing = bRestHandoffWake || (bSwing && Work.bResting == false && participationAlpha > UE_SMALL_NUMBER);
+            Work.HandoffSeparationAlpha = bRestHandoffWake ? GetRestHandoffSeparationAlpha(wakeProgress) : 1.0;
             Work.InitialTarget = Work.Target;
         }
     }
@@ -3330,6 +3631,11 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
             // partition by PairIndex or force targets together.
             MinGap *= 0.06;
         }
+        else if (bDynamic)
+        {
+            const double recoveryAlpha = FMath::Min(Pending[I].HandoffSeparationAlpha, Pending[J].HandoffSeparationAlpha);
+            MinGap *= FMath::Lerp(0.06, 1.0, recoveryAlpha);
+        }
         return true;
     };
     // Alternating sweeps reduce head/tail bias; locked endpoints never separate.
@@ -3399,8 +3705,12 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         }
         const double DebugTipLength = FVector::Dist(Solved[jointCount - 2].GetTranslation(),Solved.Last().GetTranslation()) * FMath::Clamp(static_cast<double>(ResolvedSettings.TipLengthRatio),0.1,2.0);
         FootDebugActual[I] = MeshWorld.TransformPosition(Solved.Last().GetTranslation()+Solved.Last().TransformVectorNoScale(Leg.TerminalAxisLocal).GetSafeNormal()*DebugTipLength);
-        FootPlants[I].LastActualFootWorld = FootDebugActual[I];
-        FootPlants[I].bHasActualFoot = true;
+        FFootPlantState& actualPlant = FootPlants[I];
+        actualPlant.PreviousActualFootWorld = actualPlant.LastActualFootWorld;
+        actualPlant.bHasPreviousActualFoot = actualPlant.bHasEncounterSample;
+        actualPlant.bHasEncounterSample = true;
+        actualPlant.LastActualFootWorld = FootDebugActual[I];
+        actualPlant.bHasActualFoot = true;
         if (Work.bLocked)
         {
             DebugFootLockError = FMath::Max(DebugFootLockError, FVector::Dist(FootDebugActual[I], FootPlants[I].Anchor));
@@ -3712,10 +4022,18 @@ void FKMAnimNode_SegmentLeg::GatherDebugData(FNodeDebugData& DebugData)
         Line += FString::Printf(TEXT(" [SegmentPhase %.1f deg Variation %.2f]"),
             static_cast<double>(ResolvedSettings.SegmentPhaseOffset)*360.0, ResolvedSettings.SegmentPhaseVariation);
     }
-    Line += TEXT(" [V3.31 NominalGait / StanceLock / DynamicPoseHold / RestCluster]");
+    Line += TEXT(" [V3.34 NominalGait / StanceLock / DynamicPoseHold / RestHandoff]");
     Line += FString::Printf(TEXT(" [RestCluster %s Pairs %d Triples %d]"),
         ResolvedSettings.bIsRestClusteringEnabled ? TEXT("ON") : TEXT("OFF"),
         DebugRestClusterPairs, DebugRestClusterTriples);
+    Line += FString::Printf(TEXT(" [RestClusterTimedRelease %s Pending %d Released %d]"),
+        IsRestClusterTimedReleaseEnabled() ? TEXT("ON") : TEXT("OFF"),
+        DebugRestClusterReleasePending, DebugRestClusterReleased);
+    Line += FString::Printf(TEXT(" [RestClusterPose Hold %d Release %d Done %d]"),
+        DebugRestClusterPoseHolding, DebugRestClusterPoseReleasing, DebugRestClusterPoseReleased);
+    Line += FString::Printf(TEXT(" [RestHandoff %s Encounter %d Timeout %d Deferred %d]"),
+        IsRestHandoffEnabled() ? TEXT("ON") : TEXT("OFF"), DebugRestEncounterWakes,
+        DebugRestTimeoutWakes, DebugRestHandoffDeferred);
     Line += FString::Printf(TEXT(" [NearbyPairs %d BudgetDeficit %d Handoffs %d]"),
         DebugFootprintGroups, DebugGroupWaiting, DebugGroupHandoffs);
     Line += FString::Printf(TEXT(" [FootLock %d/%d ErrorWorld %.3f Releases %d]"),

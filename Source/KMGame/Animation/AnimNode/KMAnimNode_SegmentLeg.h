@@ -117,6 +117,38 @@ struct KMGAME_API FKMSegmentLegSettings
     // Approximate 95% settling time (seconds); existing wake blend releases the offset.
     UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking", meta=(ClampMin="0.03", ClampMax="0.30", EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled"))
     float RestClusterBlendTime = 0.08f;
+    // V3.33: time the visual cluster independently of nominal toe-off.
+    // OFF restores V3.31 clustering and ordinary gait participation.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled"))
+    bool bIsRestClusterTimedReleaseEnabled = true;
+    // Real elapsed time from cluster formation onset to the first visual release.
+    // Formation blend is included in this time, never added after it.
+    // Natural/urgent wake can happen earlier; not a forced stance lock.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.0", ClampMax="0.50", EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled && bIsRestClusterTimedReleaseEnabled"))
+    float RestClusterHoldMinTime = 0.08f;
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.0", ClampMax="0.50", EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled && bIsRestClusterTimedReleaseEnabled"))
+    float RestClusterHoldMaxTime = 0.15f;
+    // Visual release stagger per member, and minimum ordinary wake spacing.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.0", ClampMax="0.20", EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled && bIsRestClusterTimedReleaseEnabled"))
+    float RestClusterReleaseInterval = 0.04f;
+    // Exact-duration fade of the cluster offset once its visual timer expires.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.01", ClampMax="0.20", EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled && bIsRestClusterTimedReleaseEnabled"))
+    float RestClusterReleaseBlendTime = 0.04f;
+    // V3.34: release actual participation rest on a neighboring foot
+    // encounter or timeout. OFF keeps the V3.33 visual-only release policy.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(EditCondition="HeavyCoordinatedTiming && EnableSharedFootprints && bIsRestClusteringEnabled && bIsRestClusterTimedReleaseEnabled"))
+    bool bIsRestHandoffEnabled = true;
+    // Actual endpoint distance, relative to neighboring hip spacing.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.10", ClampMax="0.80", EditCondition="bIsRestHandoffEnabled && bIsRestClusterTimedReleaseEnabled"))
+    float RestEncounterDistanceRatio = 0.45f;
+    // Fallback for any resting leg, including an isolated singleton.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.05", ClampMax="1.0", EditCondition="bIsRestHandoffEnabled && bIsRestClusterTimedReleaseEnabled"))
+    float RestMaxHoldTime = 0.35f;
+    // A local recovery arc from the captured rest pose into the ongoing gait.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.04", ClampMax="0.20", EditCondition="bIsRestHandoffEnabled && bIsRestClusterTimedReleaseEnabled"))
+    float RestWakeSwingTime = 0.10f;
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.10", ClampMax="1.50", EditCondition="bIsRestHandoffEnabled && bIsRestClusterTimedReleaseEnabled"))
+    float RestWakeLiftScale = 0.85f;
     // Deterministic test gait: exact half-cycle side offset, equal swing/stance,
     // generic organic variation disabled. Heavy independent timing overrides this lock.
     UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Walking")
@@ -395,6 +427,10 @@ private:
         FVector LandingStartWorld = FVector::ZeroVector;
         FVector LandingEndWorld = FVector::ZeroVector;
         FVector LastActualFootWorld = FVector::ZeroVector;
+        // Two consecutive solved endpoints allow relative approach detection.
+        bool bHasEncounterSample = false;
+        bool bHasPreviousActualFoot = false;
+        FVector PreviousActualFootWorld = FVector::ZeroVector;
         // Predicted world-space landing. Update only early in swing;
         // hold XY fixed for the approach and subsequent touchdown.
         bool bHasSwingPlan = false;
@@ -417,6 +453,7 @@ private:
         // V3.30: hold a selected stance pose in body space, not a world anchor.
         bool bIsParticipationResting = false;
         bool bIsParticipationWaking = false;
+        bool bIsRestHandoffWake = false;
         bool bParticipationWakePending = false;
         bool bParticipationStartValid = false;
         double ParticipationAge = 0.0;
@@ -424,6 +461,25 @@ private:
         FVector ParticipationStartBodyLocal = FVector::ZeroVector;
         // Reversible pose offset; never modify the original captured stance.
         FVector RestClusterOffsetBodyLocal = FVector::ZeroVector;
+        // A release episode survives changes in neighboring pose membership.
+        // Unscheduled legs have ID 0. Never restart its timer every frame.
+        uint64 RestClusterReleaseGroupId = 0;
+        double RestClusterReleaseDelay = 0.0;
+        bool bIsRestClusterReleaseStarted = false;
+        // Separate signed countdown for the visual offset. Negative means
+        // elapsed release time. Keep the episode until this rest pose ends.
+        double RestClusterPoseReleaseRemaining = 0.0;
+        bool bIsRestClusterPoseReleaseStarted = false;
+        FVector RestClusterPoseReleaseStartOffsetBodyLocal = FVector::ZeroVector;
+        void ResetRestClusterRelease()
+        {
+            RestClusterReleaseGroupId = 0;
+            RestClusterReleaseDelay = 0.0;
+            bIsRestClusterReleaseStarted = false;
+            RestClusterPoseReleaseRemaining = 0.0;
+            bIsRestClusterPoseReleaseStarted = false;
+            RestClusterPoseReleaseStartOffsetBodyLocal = FVector::ZeroVector;
+        }
         double ParticipationHoldSweep = 0.0;
         double ParticipationHoldPush = 0.0;
         double ParticipationWakeDuration = 0.15;
@@ -484,8 +540,19 @@ private:
     int32 DebugParticipationTarget = 0;
     int32 DebugRestClusterPairs = 0;
     int32 DebugRestClusterTriples = 0;
+    uint64 NextRestClusterReleaseGroupId = 1;
+    int32 DebugRestClusterReleasePending = 0;
+    int32 DebugRestClusterReleased = 0;
+    int32 DebugRestClusterPoseHolding = 0;
+    int32 DebugRestClusterPoseReleasing = 0;
+    int32 DebugRestClusterPoseReleased = 0;
+    int32 DebugRestEncounterWakes = 0;
+    int32 DebugRestTimeoutWakes = 0;
+    int32 DebugRestHandoffDeferred = 0;
     void UpdateLegParticipation();
     bool IsDynamicParticipationEnabled() const;
+    bool IsRestClusterTimedReleaseEnabled() const;
+    bool IsRestHandoffEnabled() const;
     int32 DebugFootprintGroups = 0;
     int32 DebugGroupWaiting = 0;
     int32 DebugGroupHandoffs = 0;
