@@ -9,6 +9,9 @@ class KMGAME_API UKMSkeletalMeshComponent : public USkeletalMeshComponent
 	GENERATED_UCLASS_BODY()
 	
 protected:
+	UPROPERTY(EditAnywhere, Category = "Segment|Bounds", meta = (ClampMin = "0.0"))
+	float DynamicBoundsPadding = 100.0f;
+	
 	UPROPERTY(Transient)
 	TArray<TWeakObjectPtr<class UActorComponent>> TransformUpdateComponentChilds;
 
@@ -19,6 +22,8 @@ public:
 	void DetachTransformUpdateComponent(class UActorComponent* actorComponent);
 
 	void RestoreDefaultRelativeTransform();
+	
+	virtual FBoxSphereBounds CalcBounds(const FTransform& localToWorld) const override;
 	
 protected:
 	virtual void BeginPlay() override;

@@ -440,6 +440,11 @@ void UKMSegmentMoverComponent::TickComponent(float deltaTime,
         if (bSurface) ResetSurfacePath();
         CurrentDirection=bSurface?GetSurfaceRootForward():FVector::ZeroVector;
         bWasSurfaceMovementActive=bSurface;
+        if (LogMovementDebug)
+        {
+            UE_LOG(LogTemp, Log, TEXT("[SegmentMover] SurfaceActive=%d Owner=%s"),
+                static_cast<int32>(bSurface), *GetNameSafe(GetOwner()));
+        }
     }
     if (PlayerChaseActive)
     {
@@ -458,6 +463,20 @@ void UKMSegmentMoverComponent::TickComponent(float deltaTime,
         UpdateSurfaceSteering(deltaTime);
         Super::TickComponent(deltaTime,tickType,thisTickFunction);
         RecordSurfacePath();
+        if (LogMovementDebug)
+        {
+            DebugElapsed+=FMath::Max(0.f,deltaTime);
+            if (DebugElapsed>=FMath::Max(0.1f,MovementDebugInterval))
+            {
+                DebugElapsed=0.0;
+                const AActor* owner=GetOwner();
+                UE_LOG(LogTemp, Log,
+                    TEXT("[SegmentMover] Surface Input=%s Root=%s Up=%s Velocity=%s InputReads=%d"),
+                    *CachedInput.ToString(),*GetSurfaceRootPosition().ToString(),*GetSegmentSurfaceNormal().ToString(),
+                    *(owner!=nullptr?owner->GetVelocity():FVector::ZeroVector).ToString(),DebugInputReads);
+                DebugInputReads=0;
+            }
+        }
         if (DrawSurfacePathDebug && GetWorld())
         {
             const TArray<FKMSegmentPathPoint> path=GetSurfacePathHistory();

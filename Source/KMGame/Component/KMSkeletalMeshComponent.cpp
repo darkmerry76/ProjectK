@@ -103,6 +103,37 @@ void UKMSkeletalMeshComponent::RestoreDefaultRelativeTransform()
 	RefreshBoneTransforms();
 }
 
+FBoxSphereBounds UKMSkeletalMeshComponent::CalcBounds(const FTransform& localToWorld) const
+{
+	const TArray<FTransform>& transforms = GetComponentSpaceTransforms();
+
+	if (transforms.IsEmpty())
+	{
+		return Super::CalcBounds(localToWorld);
+	}
+
+	FBox localBox(ForceInit);
+
+	for (const FTransform& transform : transforms)
+	{
+		const FVector position = transform.GetTranslation();
+
+		if (!position.ContainsNaN())
+		{
+			localBox += position;
+		}
+	}
+
+	if (!localBox.IsValid)
+	{
+		return Super::CalcBounds(localToWorld);
+	}
+
+	localBox = localBox.ExpandBy(DynamicBoundsPadding);
+
+	return FBoxSphereBounds(localBox).TransformBy(localToWorld);
+}
+
 void UKMSkeletalMeshComponent::TickComponent(float deltaTime, enum ELevelTick tickType, FActorComponentTickFunction* thisTickFunction)
 {
 	Super::TickComponent(deltaTime, tickType, thisTickFunction);
