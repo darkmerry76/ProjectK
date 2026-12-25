@@ -1522,7 +1522,7 @@ void FKMAnimNode_SpineFollow::FlushSurfaceBoneDebug(const USkeletalMeshComponent
 void FKMAnimNode_SpineFollow::FlushSegmentTrace(const USkeletalMeshComponent* mesh, const AActor* owner)
 {
 #if !UE_BUILD_SHIPPING
-    if (mesh == nullptr || owner == nullptr)
+    if (bIsLoggingSegmentTrace == false || mesh == nullptr || owner == nullptr)
     {
         PreviousSegmentTrace = FSegmentTraceFrame();
         return;
@@ -1709,7 +1709,8 @@ void FKMAnimNode_SpineFollow::PreUpdate(const UAnimInstance* animInstance)
     }
 
 #if !UE_BUILD_SHIPPING
-    bIsSegmentTraceEnabled = mesh != nullptr && mesh->GetWorld() != nullptr
+    bIsSegmentTraceEnabled = bIsLoggingSegmentTrace == true
+        && mesh != nullptr && mesh->GetWorld() != nullptr
         && mesh->GetWorld()->IsGameWorld() == true && ExternalHistory.IsEmpty() == false;
     if (bIsSegmentTraceEnabled == true)
     {

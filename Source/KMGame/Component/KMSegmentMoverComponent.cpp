@@ -399,17 +399,24 @@ void UKMSegmentMoverComponent::BeginPlay()
     {
         bHasAttemptedVisualTickBinding = false;
     }
-#if !UE_BUILD_SHIPPING
-    if (const UWorld* world = GetWorld())
+    switch (AutoModeOnBeginPlay)
     {
-        if (world->IsGameWorld() == true)
-        {
-            AutoModeOnBeginPlay = EKMSegmentAutoMode::PlayerChase;
-            StartPlayerChase();
-            bIsTestChasePending = true;
-        }
+    case EKMSegmentAutoMode::PlayerChase:
+        StartPlayerChase();
+        break;
+
+    case EKMSegmentAutoMode::Wander:
+        StartWander();
+        break;
+
+    case EKMSegmentAutoMode::AutoTest:
+        StartAutoTest();
+        break;
+
+    case EKMSegmentAutoMode::None:
+    default:
+        break;
     }
-#endif
 }
 
 void UKMSegmentMoverComponent::StartAutoTest()
@@ -1393,18 +1400,6 @@ void UKMSegmentMoverComponent::TickComponent(float deltaTime, ELevelTick tickTyp
     {
         InitializeHeadPath();
     }
-#if !UE_BUILD_SHIPPING
-    if (bIsTestChasePending == true)
-    {
-        bIsTestChasePending = false;
-        AutoModeOnBeginPlay = EKMSegmentAutoMode::PlayerChase;
-        if (TrackingMode != EKMSegmentAutoMode::PlayerChase)
-        {
-            StartPlayerChase();
-        }
-        // UE_LOG(LogTemp, Log, TEXT("[SegmentV5_12] PlayerChase enabled: %s"), *GetNameSafe(GetOwner()));
-    }
-#endif
     if (TrackingMode == EKMSegmentAutoMode::PlayerChase)
     {
         UpdatePlayerChase();

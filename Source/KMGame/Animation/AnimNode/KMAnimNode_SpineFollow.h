@@ -251,6 +251,9 @@ public:
     UPROPERTY(EditAnywhere, Category = "Surface Rotation", meta = (ClampMin = "0.0", ClampMax = "3600.0"))
     float SurfaceHeadTurnSpeed = 900.0f;
 
+    UPROPERTY(EditAnywhere, Category = "Debug", meta = (DisplayName = "Log Segment Trace"))
+    bool bIsLoggingSegmentTrace = false;
+
     UPROPERTY(EditAnywhere, Category = "Debug")
     bool DrawExternalPathDebug = false;
 

@@ -209,7 +209,6 @@ private:
     FVector CachedInput = FVector::ZeroVector;
 
     EKMSegmentAutoMode TrackingMode = EKMSegmentAutoMode::None;
-    bool bIsTestChasePending = false;
     bool bIsChaseIdle = false;
     bool bHasGroundedTarget = false;
     double GroundedTargetZ = 0.0;
