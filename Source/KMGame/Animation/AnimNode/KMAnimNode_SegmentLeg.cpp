@@ -48,6 +48,156 @@ namespace
         }
     }
 
+
+    constexpr int32 MaxSurfaceBaseProbes = 160;
+    constexpr int32 MaxSurfaceRefineTraces = 32;
+
+    // Minimal slope-bounded majorant. Never smooth a high ledge downward:
+    // propagating its height before and after the edge creates a safe ramp.
+    void BoundSurfaceSlope(const TArray<FKMSegmentSurfaceProbe>& probes,
+        TArray<double>& heights, double maxSlope)
+    {
+        for (int32 index = 1; index < heights.Num(); ++index)
+        {
+            const double gap = probes[index].GuideDistance-probes[index-1].GuideDistance;
+            heights[index] = FMath::Max(heights[index], heights[index-1]-maxSlope*gap);
+        }
+        for (int32 index = heights.Num()-2; index >= 0; --index)
+        {
+            const double gap = probes[index+1].GuideDistance-probes[index].GuideDistance;
+            heights[index] = FMath::Max(heights[index], heights[index+1]-maxSlope*gap);
+        }
+    }
+
+    bool BuildSurfaceRoute(const TArray<FKMSegmentSurfaceProbe>& probes,
+        double clearance, double edgeMargin, double maxSlope, TArray<FVector>& route)
+    {
+        route.Reset();
+        if (probes.Num() < 2) return false;
+        TArray<double> heights;
+        heights.SetNum(probes.Num());
+        for (int32 index = 0; index < probes.Num(); ++index)
+        {
+            if (probes[index].bHit == false || (index > 0
+                && probes[index].GuideDistance-probes[index-1].GuideDistance <= UE_SMALL_NUMBER)) return false;
+            heights[index] = probes[index].GroundZ;
+            // A continuous padded slope envelope rather than a binary
+            // neighbor window. Crossing a sample boundary cannot suddenly
+            // remove a full height step. The bounded probe budget keeps
+            // this quadratic pass small.
+            for (int32 other = 0; other < probes.Num(); ++other)
+            {
+                if (probes[other].bHit == false) return false;
+                const double gap = FMath::Abs(probes[index].GuideDistance-probes[other].GuideDistance);
+                const double lifted = probes[other].GroundZ-maxSlope*FMath::Max(0.0,gap-edgeMargin);
+                heights[index] = FMath::Max(heights[index],lifted);
+            }
+            heights[index] += clearance;
+        }
+        BoundSurfaceSlope(probes, heights, maxSlope);
+        // Conservative smoothing: soften concave ramp joins without cutting
+        // through a convex ledge or lowering the sampled ground envelope.
+        for (int32 pass = 0; pass < 2; ++pass)
+        {
+            const TArray<double> previous = heights;
+            for (int32 index = 1; index < heights.Num()-1; ++index)
+            {
+                const double span = probes[index+1].GuideDistance-probes[index-1].GuideDistance;
+                const double alpha = (probes[index].GuideDistance-probes[index-1].GuideDistance)/span;
+                const double across = FMath::Lerp(previous[index-1], previous[index+1], alpha);
+                heights[index] = FMath::Max(previous[index], FMath::Lerp(previous[index], across, 0.5));
+            }
+        }
+        BoundSurfaceSlope(probes, heights, maxSlope);
+        route.SetNum(probes.Num());
+        for (int32 index = 0; index < probes.Num(); ++index)
+        {
+            route[index] = probes[index].Guide;
+            route[index].Z = heights[index];
+        }
+        return true;
+    }
+
+    // Exact straight-line link length, not just equal distance on a curve.
+    // Start inside the sphere centered at the previous segment; take the
+    // first intersection while walking toward the tail of the polyline.
+    bool AdvanceSurfaceLink(const TArray<FVector>& route, const FVector& start,
+        double length, int32& segment, FVector& result)
+    {
+        if (length <= UE_SMALL_NUMBER)
+        {
+            result = start;
+            return true;
+        }
+        FVector cursor = start;
+        while (segment+1 < route.Num())
+        {
+            const FVector end = route[segment+1];
+            const FVector direction = end-cursor;
+            const FVector offset = cursor-start;
+            const double aa = direction.SizeSquared();
+            if (aa > UE_SMALL_NUMBER && (end-start).SizeSquared() >= length*length)
+            {
+                const double bb = FVector::DotProduct(offset, direction);
+                const double cc = offset.SizeSquared()-length*length;
+                const double root = FMath::Sqrt(FMath::Max(0.0, bb*bb-aa*cc));
+                const double t = FMath::Clamp((-bb+root)/aa, 0.0, 1.0);
+                result = cursor+direction*t;
+                if (t >= 1.0-1.e-9) ++segment;
+                return true;
+            }
+            cursor = end;
+            ++segment;
+        }
+        return false;
+    }
+
+    bool FitSurfaceChain(const TArray<FKMSegmentSurfaceProbe>& probes,
+        const TArray<FVector>& route, const TArray<FVector>& original,
+        double maxError, TArray<FVector>& result)
+    {
+        result.Reset();
+        if (original.Num() < 2 || route.Num() != probes.Num() || route.Num() < 2) return false;
+        FVector heading = original[1]-original[0];
+        heading.Z = 0.0;
+        heading = heading.GetSafeNormal();
+        if (heading.IsNearlyZero()) return false;
+        double best = TNumericLimits<double>::Max();
+        int32 segment = INDEX_NONE;
+        double bestAlpha = 0.0;
+        // Project the current incoming head onto only the local head region,
+        // not an unrelated loop of the tail or a stale reversed path.
+        for (int32 index = 0; index < route.Num()-1; ++index)
+        {
+            if (probes[index].GuideDistance > maxError*2.0
+                || probes[index+1].GuideDistance < -maxError*2.0) continue;
+            FVector d = route[index+1]-route[index]; d.Z = 0.0;
+            const double squared = d.SizeSquared();
+            if (squared <= UE_SMALL_NUMBER || FVector::DotProduct(d.GetSafeNormal(), heading) < 0.5) continue;
+            FVector diff = original[0]-route[index]; diff.Z=0.0;
+            const double alpha = FMath::Clamp(FVector::DotProduct(diff,d)/squared, 0.0, 1.0);
+            const double error = (diff-d*alpha).SizeSquared();
+            if (error < best)
+            {
+                best=error; segment=index; bestAlpha=alpha;
+            }
+        }
+        if (segment == INDEX_NONE || best > maxError*maxError) return false;
+        result.Add(FMath::Lerp(route[segment], route[segment+1], bestAlpha));
+        if (bestAlpha >= 1.0-1.e-9) ++segment;
+        for (int32 index = 1; index < original.Num(); ++index)
+        {
+            FVector next;
+            if (AdvanceSurfaceLink(route, result.Last(), FVector::Dist(original[index-1],original[index]), segment, next) == false)
+            {
+                result.Reset();
+                return false;
+            }
+            result.Add(next);
+        }
+        return true;
+    }
+
     constexpr float MaxFootHeightSpeed = 600.f;
     constexpr float FootHeightInterpSpeed = 15.f;
 
@@ -444,6 +594,8 @@ void FKMAnimNode_SegmentLeg::Initialize_AnyThread(const FAnimationInitializeCont
 {
     FAnimNode_SkeletalControlBase::Initialize_AnyThread(Context);
     ResolveSettings();
+    ResetSurfaceTraversal();
+    bWasSurfaceBodyOnly = false;
     SpineRequests.Reset(); FootRequests.Reset(); SpineGround.Reset(); FootGround.Reset();
     HeightOffsets.Reset(); SpineHeightValid.Reset(); FootHeights.Reset(); FootHeightValid.Reset();
     FootDebugTargets.Reset(); FootDebugActual.Reset(); TraceElapsed = 1.0;
@@ -459,6 +611,8 @@ void FKMAnimNode_SegmentLeg::Initialize_AnyThread(const FAnimationInitializeCont
     DebugRestClusterReleasePending = DebugRestClusterReleased = 0;
     DebugRestClusterPoseHolding = DebugRestClusterPoseReleasing = DebugRestClusterPoseReleased = 0;
     DebugRestEncounterWakes = DebugRestTimeoutWakes = DebugRestHandoffDeferred = 0;
+    DebugRestSlipWakes = 0;
+    DebugRestSlipMaxRatio = 0.0;
     ParticipationLowSupportTime = 0.0;
     ResetFootprints(); FootprintTime = 0.0;
     WalkPhase = 0.0;
@@ -471,6 +625,159 @@ void FKMAnimNode_SegmentLeg::Initialize_AnyThread(const FAnimationInitializeCont
 bool FKMAnimNode_SegmentLeg::HasPreUpdate() const
 {
     return true;
+}
+
+
+void FKMAnimNode_SegmentLeg::ResetSurfaceTraversal()
+{
+    SurfaceGuideCS.Reset();
+    SurfaceProbes.Reset();
+    SurfaceDebugPath.Reset();
+    SurfaceTraceElapsed = 1.0;
+    bIsSurfacePathApplied = false;
+    DebugSurfaceLinkError = DebugSurfaceHeadLift = 0.0;
+    DebugSurfaceHits = 0;
+}
+
+void FKMAnimNode_SegmentLeg::UpdateSurfaceProfile(const USkeletalMeshComponent* mesh, double deltaTime)
+{
+    if (bIsSurfaceTraversalEnabled == false || mesh == nullptr || mesh->GetWorld() == nullptr)
+    {
+        ResetSurfaceTraversal();
+        return;
+    }
+    SurfaceTraceElapsed += FMath::Clamp(deltaTime, 0.0, 0.25);
+    const double frequency = FMath::Clamp(static_cast<double>(SurfaceProbeFrequency), 5.0, 60.0);
+    if (SurfaceTraceElapsed < 1.0/frequency) return;
+    if (SurfaceGuideCS.Num() < 2)
+    {
+        SurfaceProbes.Reset();
+        return;
+    }
+    SurfaceTraceElapsed = 0.0;
+    UWorld* world = mesh->GetWorld();
+    const FTransform meshWorld = mesh->GetComponentTransform();
+    TArray<FVector> guides;
+    for (const FVector& point : SurfaceGuideCS)
+    {
+        const FVector worldPoint = meshWorld.TransformPosition(point);
+        if (worldPoint.ContainsNaN()) { SurfaceProbes.Reset(); return; }
+        if (guides.IsEmpty() || FVector::Dist2D(worldPoint, guides.Last()) > UE_SMALL_NUMBER)
+            guides.Add(worldPoint);
+    }
+    if (guides.Num() < 2) { SurfaceProbes.Reset(); return; }
+    FVector headForward = guides[0]-guides[1]; headForward.Z = 0.0;
+    headForward = headForward.GetSafeNormal();
+    FVector tailBack = guides.Last()-guides[guides.Num()-2]; tailBack.Z=0.0;
+    tailBack = tailBack.GetSafeNormal();
+    const double lookAhead = FMath::Clamp(static_cast<double>(SurfaceLookAhead), 50.0, 2000.0);
+    const double requestedSpacing = FMath::Clamp(static_cast<double>(SurfaceProbeSpacing), 5.0, 100.0);
+    double longest = 0.0, total = 0.0;
+    for (int32 index = 1; index < guides.Num(); ++index)
+    {
+        longest = FMath::Max(longest,FVector::Dist(guides[index-1],guides[index]));
+        total += FVector::Dist2D(guides[index-1],guides[index]);
+    }
+    // Some tail extension is required by a chord crossing a curved profile.
+    const double rearExtension = FMath::Max(longest*2.0, requestedSpacing*3.0);
+    TArray<FVector> knots;
+    knots.Add(guides[0]+headForward*lookAhead);
+    knots.Append(guides);
+    knots.Add(guides.Last()+tailBack*rearExtension);
+    total += lookAhead+rearExtension;
+    const double spacing = FMath::Max(requestedSpacing,
+        total/FMath::Max(1, MaxSurfaceBaseProbes-knots.Num()-1));
+
+    FCollisionQueryParams params(SCENE_QUERY_STAT(SegmentSurfaceProfile), false);
+    if (mesh->GetOwner() != nullptr) params.AddIgnoredActor(mesh->GetOwner());
+    params.AddIgnoredComponent(mesh);
+    const double up = FMath::Clamp(static_cast<double>(SurfaceProbeUp),50.0,3000.0);
+    const double down = FMath::Clamp(static_cast<double>(SurfaceProbeDown),50.0,3000.0);
+    const double normalZ = FMath::Clamp(static_cast<double>(ResolvedSettings.MinGroundNormalZ),0.0,1.0);
+    auto Probe = [&](const FVector& guide, double distance)
+    {
+        FKMSegmentSurfaceProbe sample;
+        sample.Guide=guide; sample.GuideDistance=distance;
+        FHitResult hit;
+        const FVector start=guide+FVector::UpVector*up;
+        const FVector end=guide-FVector::UpVector*down;
+        if (world->LineTraceSingleByChannel(hit,start,end,ResolvedSettings.GroundTraceChannel,params)
+            && hit.bStartPenetrating == false && hit.ImpactNormal.Z >= normalZ)
+        {
+            sample.bHit=true;
+            sample.GroundZ=hit.ImpactPoint.Z;
+        }
+        return sample;
+    };
+    TArray<FKMSegmentSurfaceProbe> base;
+    double distance=-lookAhead;
+    base.Add(Probe(knots[0],distance));
+    for (int32 index = 1; index < knots.Num(); ++index)
+    {
+        const double span=FVector::Dist2D(knots[index-1],knots[index]);
+        if (span <= UE_SMALL_NUMBER) continue;
+        const int32 divisions=FMath::Max(1,FMath::CeilToInt(span/spacing));
+        for (int32 sub=1;sub<=divisions;++sub)
+        {
+            const double alpha=static_cast<double>(sub)/divisions;
+            base.Add(Probe(FMath::Lerp(knots[index-1],knots[index],alpha),distance+span*alpha));
+        }
+        distance+=span;
+    }
+    // Refine abrupt vertical steps within the base sampling interval.
+    // The two surface samples bracket the edge instead of moving it by
+    // a full probe spacing whenever the actor takes another step.
+    TArray<FKMSegmentSurfaceProbe> refined;
+    int32 refineBudget=MaxSurfaceRefineTraces;
+    for (int32 index=0;index<base.Num()-1;++index)
+    {
+        const FKMSegmentSurfaceProbe& a=base[index];
+        const FKMSegmentSurfaceProbe& b=base[index+1];
+        refined.Add(a);
+        const double span=b.GuideDistance-a.GuideDistance;
+        if (a.bHit == false || b.bHit == false
+            || FMath::Abs(b.GroundZ-a.GroundZ) <= FMath::Max(25.0,span*0.8)) continue;
+        FKMSegmentSurfaceProbe left=a,right=b;
+        for (int32 pass=0;pass<5 && refineBudget>0;++pass)
+        {
+            if (right.GuideDistance-left.GuideDistance <= 1.0) break;
+            FKMSegmentSurfaceProbe middle=Probe((left.Guide+right.Guide)*0.5,
+                (left.GuideDistance+right.GuideDistance)*0.5);
+            --refineBudget;
+            if (middle.bHit == false) break;
+            if (FMath::Abs(middle.GroundZ-a.GroundZ) <= FMath::Abs(middle.GroundZ-b.GroundZ)) left=middle;
+            else right=middle;
+        }
+        if (left.GuideDistance>a.GuideDistance+UE_SMALL_NUMBER) refined.Add(left);
+        if (right.GuideDistance<b.GuideDistance-UE_SMALL_NUMBER
+            && right.GuideDistance>left.GuideDistance+UE_SMALL_NUMBER) refined.Add(right);
+    }
+    if (base.IsEmpty() == false) refined.Add(base.Last());
+    // Do not interpolate across unsupported terrain. Retain only the
+    // contiguous supported run containing the input head.
+    int32 head=INDEX_NONE;
+    double best=TNumericLimits<double>::Max();
+    for (int32 index=0;index<refined.Num();++index)
+    {
+        const double error=FMath::Abs(refined[index].GuideDistance);
+        if (error<best) { best=error;head=index; }
+    }
+    SurfaceProbes.Reset();
+    DebugSurfaceHits=0;
+    if (head==INDEX_NONE || refined[head].bHit==false) return;
+    int32 first=head,last=head;
+    while (first>0 && refined[first-1].bHit) --first;
+    while (last+1<refined.Num() && refined[last+1].bHit) ++last;
+    for (int32 index=first;index<=last;++index) SurfaceProbes.Add(refined[index]);
+    DebugSurfaceHits=SurfaceProbes.Num();
+    if (DrawDebug)
+    {
+        for (const FKMSegmentSurfaceProbe& sample:SurfaceProbes)
+        {
+            FVector point=sample.Guide;point.Z=sample.GroundZ;
+            DrawDebugPoint(world,point,6.f,FColor::Cyan,false,0.05f);
+        }
+    }
 }
 
 void FKMAnimNode_SegmentLeg::PreUpdate(const UAnimInstance* AnimInstance)
@@ -508,7 +815,13 @@ void FKMAnimNode_SegmentLeg::PreUpdate(const UAnimInstance* AnimInstance)
         bHasPreviousOwnerPosition = !Position.ContainsNaN();
     }
     else bHasPreviousOwnerPosition = false;
+    UpdateSurfaceProfile(Mesh, World ? static_cast<double>(World->GetDeltaSeconds()) : 0.0);
     if (!World) { SpineGround.Reset(); FootGround.Reset(); FootprintGround.Reset(); return; }
+    if (bIsSurfaceTraversalEnabled && DrawDebug)
+    {
+        for (int32 index=1; index<SurfaceDebugPath.Num(); ++index)
+            DrawDebugLine(World, SurfaceDebugPath[index-1], SurfaceDebugPath[index], FColor::Green, false, 0.04f, 0, 2.f);
+    }
     TraceElapsed += FMath::Max(0.f, World->GetDeltaSeconds());
     const double TraceHz = FMath::Clamp(static_cast<double>(ResolvedSettings.TerrainTraceFrequency), 1.0, 120.0);
     if (TraceElapsed < 1.0 / TraceHz) return;
@@ -900,6 +1213,7 @@ void FKMAnimNode_SegmentLeg::UpdateOrganicSteps(double advance, bool bFreeze)
                 plant.bParticipationWakePending = false;
                 plant.bParticipationStartValid = false;
                 plant.RestClusterOffsetBodyLocal = FVector::ZeroVector;
+                plant.ResetRestSlip();
                 plant.ResetRestClusterRelease();
                 plant.ParticipationAge = 0.0;
                 plant.bParticipationHasNominalPhase = false;
@@ -1155,6 +1469,8 @@ void FKMAnimNode_SegmentLeg::InitializeBoneReferences(const FBoneContainer& Requ
         if (!TerrainBones.IsEmpty() && RequiredBones.GetParentBoneIndex(Bone) != TerrainBones.Last()) break;
         TerrainBones.Add(Bone);
     }
+    ResetSurfaceTraversal();
+    bWasSurfaceBodyOnly = false;
     HeightOffsets.Init(0.0, TerrainBones.Num());
     SpineHeightValid.Init(0, TerrainBones.Num());
     FootHeights.Init(0.0, Legs.Num()); FootHeightValid.Init(0, Legs.Num());
@@ -1195,6 +1511,8 @@ void FKMAnimNode_SegmentLeg::EvaluateSkeletalControl_AnyThread(FComponentSpacePo
     RootTransforms.Sort(FCompareBoneTransformIndex());
     if (RootScaleOnly)
     {
+        ResetSurfaceTraversal();
+        bWasSurfaceBodyOnly = false;
         SpineRequests.Reset(); FootRequests.Reset();
         FootDebugTargets.Reset(); FootDebugActual.Reset();
         SpineHeightValid.Reset(); FootHeightValid.Reset(); FootPlants.Reset(); BodyReactions.Reset(); OrganicSteps.Reset(); RuntimeSteps.Reset();
@@ -1214,8 +1532,44 @@ void FKMAnimNode_SegmentLeg::EvaluateSkeletalControl_AnyThread(FComponentSpacePo
         ScaledOutput.Pose.LocalBlendCSBoneTransforms(RootTransforms, 1.f);
     }
     TArray<FTransform> OriginalBody, AdjustedBody;
+    const bool bBodyOnly = bIsSurfaceTraversalEnabled && bIsSurfaceBodyOnly;
+    if (bBodyOnly != bWasSurfaceBodyOnly)
+    {
+        // Never reuse contacts captured before a body-only preview.
+        FootPlants.Reset(); BodyReactions.Reset();
+        FootHeightValid.Reset(); FootHeights.Reset();
+        FootRequests.Reset(); FootGround.Reset();
+        ResetFootprints();
+        bWasSurfaceBodyOnly=bBodyOnly;
+    }
     SolveBody(ScaledOutput, MeshWorld, OriginalBody, AdjustedBody, OutBoneTransforms);
-    SolveLegs(ScaledOutput, MeshWorld, OriginalBody, AdjustedBody, OutBoneTransforms);
+    if (bBodyOnly == true)
+    {
+        // Child pose inherits the moved body. Keep the explicit leg scale
+        // by transporting each already-scaled root to its adjusted parent.
+        for (int32 index=0; index<Legs.Num(); ++index)
+        {
+            const FKMSegmentLegRuntime& leg=Legs[index];
+            FTransform root=ScaledOutput.Pose.GetComponentSpaceTransform(leg.Bones[0]);
+            const int32 body=TerrainBones.IndexOfByKey(leg.Body);
+            if (OriginalBody.IsValidIndex(body) && AdjustedBody.IsValidIndex(body))
+            {
+                const FTransform& before=OriginalBody[body];
+                const FTransform& after=AdjustedBody[body];
+                const FQuat delta=(after.GetRotation()*before.GetRotation().Inverse()).GetNormalized();
+                root.SetTranslation(after.GetTranslation()+delta.RotateVector(root.GetTranslation()-before.GetTranslation()));
+                root.SetRotation((delta*root.GetRotation()).GetNormalized());
+            }
+            OutBoneTransforms.Emplace(leg.Bones[0],root);
+        }
+        FootRequests.Reset(); FootDebugTargets.Reset(); FootDebugActual.Reset();
+        ValidFootHits=DebugGroundIKFeet=DebugPlantedFeet=DebugFootLockReleased=0;
+        DebugFootLockError=DebugGroundIKAlpha=0.0;
+    }
+    else
+    {
+        SolveLegs(ScaledOutput, MeshWorld, OriginalBody, AdjustedBody, OutBoneTransforms);
+    }
     OutBoneTransforms.Sort(FCompareBoneTransformIndex());
 }
 
@@ -1235,6 +1589,11 @@ void FKMAnimNode_SegmentLeg::SolveBody(FComponentSpacePoseContext& Output, const
     SpineRequests.SetNum(N); FootRequests.SetNum(Legs.Num());
     FootDebugTargets.SetNum(Legs.Num()); FootDebugActual.SetNum(Legs.Num());
     ValidSpineHits = ValidFootHits = 0;
+    bIsSurfacePathApplied = false;
+    DebugSurfaceLinkError = DebugSurfaceHeadLift = 0.0;
+    SurfaceDebugPath.Reset();
+    if (bIsSurfaceTraversalEnabled) SurfaceGuideCS.SetNum(N);
+    else SurfaceGuideCS.Reset();
     const double HeightBlend = ResolvedSettings.GroundHeightSmoothTime > 0.f
         ? 1.0-FMath::Exp(-TerrainDt/ResolvedSettings.GroundHeightSmoothTime) : 1.0;
     const double MaxAdjust = FMath::Max(0.f, ResolvedSettings.MaxHeightAdjustment);
@@ -1250,6 +1609,7 @@ void FKMAnimNode_SegmentLeg::SolveBody(FComponentSpacePoseContext& Output, const
     {
         OriginalBody[I] = Output.Pose.GetComponentSpaceTransform(TerrainBones[I]);
         OriginalWorld[I] = MeshWorld.TransformPosition(OriginalBody[I].GetTranslation());
+        if (bIsSurfaceTraversalEnabled) SurfaceGuideCS[I]=OriginalBody[I].GetTranslation();
         SpineRequests[I] = OriginalWorld[I];
         GroundValid[I] = HasGround(SpineGround,I,SpineRequests[I]);
         ValidSpineHits += GroundValid[I] ? 1 : 0;
@@ -1368,10 +1728,42 @@ void FKMAnimNode_SegmentLeg::SolveBody(FComponentSpacePoseContext& Output, const
         Shift/=N;
         for (FVector& P : AdjustedWorld) P.Z+=Shift;
     }
+    if (bIsSurfaceTraversalEnabled && N>1 && SurfaceProbes.Num()>1)
+    {
+        double supportedClearance=0.0;
+        int32 supportedCount=0;
+        for (int32 index=0;index<N;++index)
+        {
+            if (LegCounts[index]>0) { supportedClearance+=Clearance[index]; ++supportedCount; }
+        }
+        const double clearance = SurfaceBodyClearanceOverride>0.f
+            ? static_cast<double>(SurfaceBodyClearanceOverride)
+            : FMath::Max(1.0,(supportedCount>0 ? supportedClearance/supportedCount : 1.0)+ResolvedSettings.BodyHeightOffset);
+        const double slope = FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(static_cast<double>(SurfaceRampAngle),15.0,75.0)));
+        double longestLink=0.0;
+        for (int32 index=1;index<N;++index)
+            longestLink=FMath::Max(longestLink,FVector::Dist(OriginalWorld[index-1],OriginalWorld[index]));
+        const double edgeMargin=FMath::Max(FMath::Clamp(static_cast<double>(SurfaceEdgeMargin),0.0,300.0),
+            longestLink*0.5);
+        TArray<FVector> route,fitted;
+        if (BuildSurfaceRoute(SurfaceProbes,clearance,edgeMargin,slope,route)
+            && FitSurfaceChain(SurfaceProbes,route,OriginalWorld,
+                FMath::Clamp(static_cast<double>(SurfaceMaxProfileError),10.0,300.0),fitted))
+        {
+            bIsSurfacePathApplied=true;
+            AdjustedWorld=MoveTemp(fitted);
+            SurfaceDebugPath=MoveTemp(route);
+            DebugSurfaceHeadLift=AdjustedWorld[0].Z-OriginalWorld[0].Z;
+            for (int32 index=1;index<N;++index)
+                DebugSurfaceLinkError=FMath::Max(DebugSurfaceLinkError,FMath::Abs(
+                    FVector::Dist(AdjustedWorld[index-1],AdjustedWorld[index])
+                    -FVector::Dist(OriginalWorld[index-1],OriginalWorld[index])));
+        }
+    }
     for (int32 I = 0; I < N; ++I)
     {
         AdjustedBody[I] = OriginalBody[I];
-        if (!ResolvedSettings.EnableSpineGroundAdaptation || (ValidSpineHits==0 && !SpineHeightValid.Contains(1))) continue;
+        if (bIsSurfacePathApplied == false && (!ResolvedSettings.EnableSpineGroundAdaptation || (ValidSpineHits==0 && !SpineHeightValid.Contains(1)))) continue;
         AdjustedBody[I].SetTranslation(MeshWorld.InverseTransformPosition(AdjustedWorld[I]));
         if (N > 1)
         {
@@ -1675,6 +2067,8 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
     DebugParticipationTarget = desired;
     const bool bTimedRelease = bEnabled && IsRestClusterTimedReleaseEnabled() && desired < count;
     const bool bRestHandoff = bTimedRelease && IsRestHandoffEnabled();
+    const bool bSlipRelease = bRestHandoff && ResolvedSettings.bIsRestSlipReleaseEnabled;
+    const double slipLimit = FMath::Clamp(static_cast<double>(ResolvedSettings.RestSlipDistanceRatio), 0.10, 1.50);
     const double encounterRatio = FMath::Clamp(static_cast<double>(ResolvedSettings.RestEncounterDistanceRatio), 0.10, 0.80);
     const double maxRestHold = FMath::Clamp(static_cast<double>(ResolvedSettings.RestMaxHoldTime), 0.05, 1.0);
     // Permit a tiny exchange reserve, not an uncontrolled mass wake.
@@ -1683,6 +2077,8 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
     const double clusterReleaseInterval = FMath::Clamp(static_cast<double>(ResolvedSettings.RestClusterReleaseInterval), 0.0, 0.20);
     DebugRestClusterReleased = 0;
     DebugRestEncounterWakes = DebugRestTimeoutWakes = DebugRestHandoffDeferred = 0;
+    DebugRestSlipWakes = 0;
+    DebugRestSlipMaxRatio = 0.0;
     int32 activeCount = 0;
     int32 wakingCount = 0;
     int32 activeSide[2] = {0, 0};
@@ -1694,6 +2090,14 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
         const int32 side = Legs[index].bLeft ? 0 : 1;
         ++totalSide[side];
         plant.ParticipationAge = FMath::Min(60.0, plant.ParticipationAge + dt);
+        if (bSlipRelease == false || plant.bIsParticipationResting == false || plant.bParticipationStartValid == false)
+        {
+            plant.ResetRestSlip();
+        }
+        else
+        {
+            DebugRestSlipMaxRatio = FMath::Max(DebugRestSlipMaxRatio, plant.GetRestSlipRatio());
+        }
         if (bTimedRelease == false || plant.bIsParticipationResting == false || plant.bParticipationStartValid == false)
         {
             plant.ResetRestClusterRelease();
@@ -1738,6 +2142,7 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
             }
             ++DebugRestClusterReleased;
         }
+        plant.ResetRestSlip();
         plant.bIsParticipationResting = false;
         plant.bIsParticipationWaking = plant.bParticipationStartValid;
         plant.bIsRestHandoffWake = false;
@@ -1854,6 +2259,7 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
         int32 encounterDonor = INDEX_NONE;
         bool bWakeWithHandoff = false;
         bool bWakeByEncounter = false;
+        bool bWakeBySlip = false;
         double wakeScore = -TNumericLimits<double>::Max();
         for (int32 index = 0; index < count; ++index)
         {
@@ -1882,11 +2288,15 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
             const int32 donor = bEncounter ? (frontEncounter >= rearEncounter ? front : rear) : INDEX_NONE;
             const bool bMaxHoldExpired = bRestHandoff && plant.ParticipationAge >= maxRestHold;
             const bool bTimeout = bRestHandoff && (bClusterReady || bMaxHoldExpired);
+            const double slipRatio = bSlipRelease ? plant.GetRestSlipRatio() : 0.0;
+            const bool bSlipExpired = bSlipRelease && plant.bHasRestSlipSample
+                && (bNeedsGround == false || plant.bGroundReachable)
+                && slipRatio >= slipLimit;
             // A recently captured pose gets a brief stable interval. The
             // actual encounter/timeout may start a recovery at any phase.
             const bool bForcedRequest = bRestHandoff && plant.bParticipationStartValid
                 && plant.ParticipationAge >= 0.035 && bReleaseInterval == false
-                && (bEncounter || bTimeout);
+                && (bEncounter || bTimeout || bSlipExpired);
             const bool bForcedWake = bForcedRequest && activeCount < maxHandoffActive
                 && wakingCount < maxConcurrentWakes;
             if (bForcedRequest == true && bForcedWake == false) ++DebugRestHandoffDeferred;
@@ -1901,10 +2311,12 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
             const double score = ageCycles + 2.0*sideDeficit + (bHandoff ? 0.8 : 0.0)
                 + 0.45*proximity + (IsResting(front) && IsResting(rear) ? 0.5 : 0.0)
                 + (bGroundLost ? 5.0 : 0.0) + (bTurn ? 2.0 : 0.0)
-                + (bClusterReady && bRotate ? 3.0 : 0.0);
-            // Prioritize overdue rests so continual encounters cannot starve
-            // them. Otherwise let an encounter lead the local role exchange.
-            const int32 priority = bForcedWake ? (bMaxHoldExpired ? 3 : (bEncounter ? 2 : 1)) : 0;
+                + (bClusterReady && bRotate ? 3.0 : 0.0)
+                + (bSlipExpired ? 2.0*FMath::Clamp(slipRatio/slipLimit-1.0, 0.0, 3.0) : 0.0);
+            // Keep the maximum-rest fairness rule. Then prioritize a leg
+            // exceeding its slide budget, then encounters and group timers.
+            // All paths retain the existing wake reserve and group stagger.
+            const int32 priority = bForcedWake ? (bMaxHoldExpired ? 4 : (bSlipExpired ? 3 : (bEncounter ? 2 : 1))) : 0;
             if (priority > wakePriority || (priority == wakePriority && score > wakeScore))
             {
                 wakePriority = priority;
@@ -1912,6 +2324,7 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
                 wakeIndex = index;
                 bWakeWithHandoff = bForcedWake;
                 bWakeByEncounter = bForcedWake && bEncounter;
+                bWakeBySlip = bForcedWake && bSlipExpired && bMaxHoldExpired == false;
                 encounterDonor = bWakeByEncounter ? donor : INDEX_NONE;
             }
         }
@@ -1924,7 +2337,8 @@ void FKMAnimNode_SegmentLeg::UpdateLegParticipation()
             {
                 wakePlant.bIsRestHandoffWake = true;
                 wakePlant.ParticipationWakeDuration = FMath::Clamp(static_cast<double>(ResolvedSettings.RestWakeSwingTime), 0.04, 0.20);
-                if (bWakeByEncounter == true) ++DebugRestEncounterWakes;
+                if (bWakeBySlip == true) ++DebugRestSlipWakes;
+                else if (bWakeByEncounter == true) ++DebugRestEncounterWakes;
                 else ++DebugRestTimeoutWakes;
             }
             ++DebugGroupHandoffs;
@@ -2522,7 +2936,8 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
     {
         const FTransform Original = Output.Pose.GetComponentSpaceTransform(Bone);
         const int32 Index = TerrainBones.IndexOfByKey(BodyBone);
-        if (!ResolvedSettings.EnableSpineGroundAdaptation || Index == INDEX_NONE || (ValidSpineHits==0 && !SpineHeightValid.Contains(1))) return Original;
+        if (Index == INDEX_NONE || (bIsSurfacePathApplied == false
+            && (!ResolvedSettings.EnableSpineGroundAdaptation || (ValidSpineHits==0 && !SpineHeightValid.Contains(1))))) return Original;
         if (Bone == BodyBone) return AdjustedBody[Index];
         // Body adaptation is rigid (translation + rotation). Transport the
         // leg without decomposing a possibly reflected relative transform.
@@ -3398,7 +3813,7 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
     {
         BodyReactions.Init(FBodyReaction(), BodyCount);
     }
-    if (BodyCount > 1)
+    if (BodyCount > 1 && bIsSurfacePathApplied == false)
     {
         struct FLoad { int32 Left=INDEX_NONE, Right=INDEX_NONE; double Roll=0.0; double Drive=0.0; double Valid=0.0; bool bPair=false; };
         TArray<FLoad> Loads; Loads.SetNum(BodyCount);
@@ -3670,13 +4085,18 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         DebugRemainingOverlap = FMath::Max(DebugRemainingOverlap,MinGap-FVector::DotProduct(Pending[I].Target-Pending[J].Target,Axis));
     }
     // Only now solve each rigid chain against its corrected endpoint.
+    const bool bTrackRestSlip = IsRestHandoffEnabled() && ResolvedSettings.bIsRestSlipReleaseEnabled;
     for (int32 I=0; I<Legs.Num(); ++I)
     {
         const FKMSegmentLegRuntime& Leg = Legs[I];
         FPendingLeg& Work = Pending[I];
         TArray<FTransform, TInlineAllocator<8>>& Solved = Work.Solved;
         const int32 jointCount = Solved.Num();
-        if (jointCount < 2 || Leg.Bones.Num() != jointCount + 1) continue;
+        if (jointCount < 2 || Leg.Bones.Num() != jointCount + 1)
+        {
+            FootPlants[I].bHasRestSlipSample = false;
+            continue;
+        }
         if (Work.bSolve)
         {
             const FVector TargetWorld = MeshWorld.TransformPosition(Work.Target);
@@ -3711,6 +4131,26 @@ void FKMAnimNode_SegmentLeg::SolveLegs(FComponentSpacePoseContext& Output, const
         actualPlant.bHasEncounterSample = true;
         actualPlant.LastActualFootWorld = FootDebugActual[I];
         actualPlant.bHasActualFoot = true;
+        if (bTrackRestSlip == true && actualPlant.bIsParticipationResting == true
+            && actualPlant.bParticipationStartValid == true)
+        {
+            const bool bCanSample = Work.bSolve && Work.bResting
+                && (ResolvedSettings.EnableFootGroundIK == false || EnableTestWalking
+                    || (actualPlant.bGroundReachable && actualPlant.GroundIKAlpha >= 0.90));
+            const FTransform body = GetAdjusted(Leg.Body, Leg.Body);
+            const FVector clusterDeltaWorld = MeshWorld.TransformVector(body.TransformVector(
+                actualPlant.RestClusterOffsetBodyLocal - actualPlant.RestSlipPreviousClusterOffsetBodyLocal));
+            const double gap = FMath::Max(actualPlant.ParticipationHipGapWorld, actualPlant.RestSlipReferenceGapWorld);
+            // Reject implausible inter-frame jumps but allow high-speed
+            // physical movement and low-FPS evaluations.
+            const double maxSampleDistance = FMath::Max(3.0*gap,
+                gap + 3.0*FMath::Max(0.0, static_cast<double>(EffectiveMoveSpeed))*TerrainDt);
+            actualPlant.UpdateRestSlipSample(FootDebugActual[I], clusterDeltaWorld, bCanSample, maxSampleDistance);
+        }
+        else
+        {
+            actualPlant.ResetRestSlip();
+        }
         if (Work.bLocked)
         {
             DebugFootLockError = FMath::Max(DebugFootLockError, FVector::Dist(FootDebugActual[I], FootPlants[I].Anchor));
@@ -4022,7 +4462,12 @@ void FKMAnimNode_SegmentLeg::GatherDebugData(FNodeDebugData& DebugData)
         Line += FString::Printf(TEXT(" [SegmentPhase %.1f deg Variation %.2f]"),
             static_cast<double>(ResolvedSettings.SegmentPhaseOffset)*360.0, ResolvedSettings.SegmentPhaseVariation);
     }
-    Line += TEXT(" [V3.34 NominalGait / StanceLock / DynamicPoseHold / RestHandoff]");
+    Line += TEXT(" [V4.01 SurfaceProfile / V3.35 Walking]");
+    Line += FString::Printf(TEXT(" [Surface %s BodyOnly %s Path %s Probes %d HeadLift %.2f LinkError %.4f]"),
+        bIsSurfaceTraversalEnabled ? TEXT("ON") : TEXT("OFF"),
+        bIsSurfaceTraversalEnabled && bIsSurfaceBodyOnly ? TEXT("ON") : TEXT("OFF"),
+        bIsSurfacePathApplied ? TEXT("OK") : TEXT("Fallback"),
+        DebugSurfaceHits,DebugSurfaceHeadLift,DebugSurfaceLinkError);
     Line += FString::Printf(TEXT(" [RestCluster %s Pairs %d Triples %d]"),
         ResolvedSettings.bIsRestClusteringEnabled ? TEXT("ON") : TEXT("OFF"),
         DebugRestClusterPairs, DebugRestClusterTriples);
@@ -4034,6 +4479,9 @@ void FKMAnimNode_SegmentLeg::GatherDebugData(FNodeDebugData& DebugData)
     Line += FString::Printf(TEXT(" [RestHandoff %s Encounter %d Timeout %d Deferred %d]"),
         IsRestHandoffEnabled() ? TEXT("ON") : TEXT("OFF"), DebugRestEncounterWakes,
         DebugRestTimeoutWakes, DebugRestHandoffDeferred);
+    Line += FString::Printf(TEXT(" [RestSlip %s Wake %d Max %.2f / %.2f gap]"),
+        IsRestHandoffEnabled() && ResolvedSettings.bIsRestSlipReleaseEnabled ? TEXT("ON") : TEXT("OFF"),
+        DebugRestSlipWakes, DebugRestSlipMaxRatio, static_cast<double>(ResolvedSettings.RestSlipDistanceRatio));
     Line += FString::Printf(TEXT(" [NearbyPairs %d BudgetDeficit %d Handoffs %d]"),
         DebugFootprintGroups, DebugGroupWaiting, DebugGroupHandoffs);
     Line += FString::Printf(TEXT(" [FootLock %d/%d ErrorWorld %.3f Releases %d]"),

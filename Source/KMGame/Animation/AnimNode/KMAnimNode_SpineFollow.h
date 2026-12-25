@@ -4,6 +4,9 @@
 #include "BoneControllers/AnimNode_SkeletalControlBase.h"
 #include "KMAnimNode_SpineFollow.generated.h"
 
+class AActor;
+class USkeletalMeshComponent;
+
 UENUM(BlueprintType)
 enum class EKMSpineFollowRotationMode : uint8
 {
@@ -95,6 +98,17 @@ struct FKMSpineFollowPathPoint
     FVector Tangent = FVector::ZeroVector;
 };
 
+struct FKMSpineFollowLinkRuntime
+{
+    FQuat WorldFrame = FQuat::Identity;
+    FQuat IntermediateWorldFrame = FQuat::Identity;
+    FVector PreviousWorldPosition = FVector::ZeroVector;
+    bool bHasWorldPosition = false;
+    bool bIsValid = false;
+    bool bIsBlending = false;
+    bool bWasSurface = false;
+};
+
 struct FKMSpineFollowChainRuntime
 {
     TArray<FCompactPoseBoneIndex> BoneIndices;
@@ -102,6 +116,7 @@ struct FKMSpineFollowChainRuntime
     TArray<FKMSpineFollowPathPoint> History;
     TArray<FVector> LocalUpDirections;
     TArray<FTransform> InputTransforms;
+    TArray<FKMSpineFollowLinkRuntime> ExternalLinks;
     FVector PreviousAnchor = FVector::ZeroVector;
     FVector ForwardDirection = FVector::ZeroVector;
     FVector ForwardSampleAnchor = FVector::ZeroVector;
@@ -117,6 +132,14 @@ struct FKMSpineFollowChainRuntime
     bool HeadHistoryInitialized = false;
     bool PathInitialized = false;
     bool HasMoved = false;
+
+    // World-space terminal orientation prevents the capsule's abrupt turn
+    // from being inherited by the visible head for a single frame.
+    FQuat ExternalSurfaceHeadWorldRotation = FQuat::Identity;
+    FVector ExternalSurfaceHeadWorldPosition = FVector::ZeroVector;
+    bool bHasExternalSurfaceHeadRotation = false;
+    bool bWasExternalSurfaceHeadActive = false;
+    bool bIsExternalSurfaceHeadReturnPending = false;
 
     void ResetPath()
     {
@@ -134,8 +157,14 @@ struct FKMSpineFollowChainRuntime
         IKBaseDirection = FVector::ZeroVector;
         IKPositions.Reset();
         IKLengths.Reset();
+        ExternalLinks.Reset();
         PathInitialized = false;
         HasMoved = false;
+        ExternalSurfaceHeadWorldRotation = FQuat::Identity;
+        ExternalSurfaceHeadWorldPosition = FVector::ZeroVector;
+        bHasExternalSurfaceHeadRotation = false;
+        bWasExternalSurfaceHeadActive = false;
+        bIsExternalSurfaceHeadReturnPending = false;
     }
 };
 
@@ -213,8 +242,68 @@ public:
     UPROPERTY(EditAnywhere, Category = "External Wave", meta = (ClampMin = "1.0"))
     float ExternalWaveHeadFadeDistance = 100.0f;
 
+    // Spatial half-window (world cm) for body roll across a surface corner.
+    // Positions and bone chord lengths are not smoothed or resampled.
+    UPROPERTY(EditAnywhere, Category = "Surface Rotation", meta = (ClampMin = "0.0", ClampMax = "200.0"))
+    float SurfaceNormalBlendDistance = 35.0f;
+
+    // Maximum head rotation speed in world degrees/sec. Zero is immediate.
+    UPROPERTY(EditAnywhere, Category = "Surface Rotation", meta = (ClampMin = "0.0", ClampMax = "3600.0"))
+    float SurfaceHeadTurnSpeed = 900.0f;
+
     UPROPERTY(EditAnywhere, Category = "Debug")
     bool DrawExternalPathDebug = false;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface")
+    bool DrawSampledSurfaceNormalDebug = false;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface")
+    bool DrawBlendedSurfaceNormalDebug = false;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface")
+    bool DrawTargetSurfaceNormalDebug = false;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface")
+    bool DrawAppliedSurfaceNormalDebug = false;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface")
+    bool DrawSurfaceForwardDebug = false;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface")
+    bool DrawFinalMeshSurfaceNormalDebug = false;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface")
+    bool LogSurfaceBoneDebug = false;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface", meta = (ClampMin = "1"))
+    int32 SurfaceDebugBoneStride = 1;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface", meta = (ClampMin = "1.0"))
+    float SurfaceDebugArrowLength = 45.0f;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface", meta = (ClampMin = "0.0"))
+    float SurfaceDebugLogInterval = 0.1f;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface")
+    FName SurfaceDebugLogBone = NAME_None;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface History")
+    bool LogSurfaceHistory = false;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface History", meta = (ClampMin = "0.0"))
+    float SurfaceHistoryLogInterval = 0.05f;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface History", meta = (ClampMin = "0.1", ClampMax = "180.0"))
+    float SurfaceHistoryAngleThreshold = 5.0f;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface History", meta = (ClampMin = "0.0"))
+    float SurfaceHistoryPositionThreshold = 1.0f;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface History", meta = (ClampMin = "1"))
+    int32 SurfaceHistoryBoneStride = 1;
+
+    UPROPERTY(EditAnywhere, Category = "Debug|Surface History")
+    FName SurfaceHistoryBoneFilter = NAME_None;
 
 public:
 
@@ -253,17 +342,152 @@ private:
     TArray<FExternalDebugPoint> ExternalDebugPoints;
     FVector ExternalDebugRootTarget = FVector::ZeroVector;
 
+    struct FExternalSurfaceDebugSample
+    {
+        int32 ChainIndex = INDEX_NONE;
+        int32 ChainBoneIndex = INDEX_NONE;
+        int32 MeshBoneIndex = INDEX_NONE;
+        double DistanceFromHead = 0.0;
+        float Weight = 0.0f;
+        bool bIsHead = false;
+        bool bHasTargetFrame = false;
+        bool bIsOutputWritten = false;
+        FVector PathPosition = FVector::ZeroVector;
+        FVector BonePosition = FVector::ZeroVector;
+        FVector PathNormal = FVector::ZeroVector;
+        FVector PathForward = FVector::ZeroVector;
+        FVector BlendedNormal = FVector::ZeroVector;
+        FVector TargetNormal = FVector::ZeroVector;
+        FVector TargetForward = FVector::ZeroVector;
+        FVector InputNormal = FVector::ZeroVector;
+        FVector InputForward = FVector::ZeroVector;
+        FVector LocalUp = FVector::ZeroVector;
+        FVector LocalForward = FVector::ZeroVector;
+        FVector AppliedNormal = FVector::ZeroVector;
+        FVector AppliedForward = FVector::ZeroVector;
+        FVector AppliedFrameNormal = FVector::ZeroVector;
+    };
+
+    struct FSegmentTraceBone
+    {
+        int32 MeshIndex = INDEX_NONE;
+        int32 ChainIndex = INDEX_NONE;
+        int32 BoneIndex = INDEX_NONE;
+        FVector PathPosition = FVector::ZeroVector;
+        FVector TargetPosition = FVector::ZeroVector;
+        FVector OutputPosition = FVector::ZeroVector;
+        FVector Normal = FVector::UpVector;
+        FQuat TargetFrame = FQuat::Identity;
+        FQuat FilteredFrame = FQuat::Identity;
+        FQuat OutputRotation = FQuat::Identity;
+        double ExpectedLength = 0.0;
+        bool bHasFrame = false;
+    };
+
+    struct FSegmentTraceFrame
+    {
+        TArray<FSegmentTraceBone> Bones;
+        FVector Root = FVector::ZeroVector;
+        FVector Head = FVector::ZeroVector;
+        FVector Normal = FVector::UpVector;
+        FVector Forward = FVector::ForwardVector;
+        uint64 Frame = 0;
+        uint32 PathRevision = 0;
+        int32 PathPoints = 0;
+        double DeltaTime = 0.0;
+        double PositionStepLimit = 0.0;
+        int32 LimitedBoneCount = 0;
+        bool bIsSurface = false;
+        bool bIsMixed = false;
+        bool bIsLinkReset = false;
+    };
+
+    FSegmentTraceFrame SegmentTrace;
+    FSegmentTraceFrame PreviousSegmentTrace;
+    bool bIsSegmentTraceEnabled = false;
+
+    void FlushSegmentTrace(const USkeletalMeshComponent* mesh, const AActor* owner);
+
+    TArray<FExternalSurfaceDebugSample> ExternalSurfaceDebugSamples;
+    FTransform ExternalSurfaceDebugCapsuleTransform = FTransform::Identity;
+    FTransform ExternalSurfaceDebugComponentTransform = FTransform::Identity;
+    FTransform ExternalSurfaceDebugPreUpdateTransform = FTransform::Identity;
+    uint64 ExternalSurfaceDebugVisualPoseFrame = 0;
+    FVector ExternalSurfaceDebugHeadNormal = FVector::UpVector;
+    FVector ExternalSurfaceDebugHeadForward = FVector::ForwardVector;
+    FVector ExternalSurfaceDebugHeadPosition = FVector::ZeroVector;
+    uint64 ExternalSurfaceDebugSnapshotFrame = 0;
+    double ExternalSurfaceDebugSnapshotTime = 0.0;
+    bool bIsExternalSurfaceDebugActive = false;
+    bool bIsExternalSurfaceDebugMixedPath = false;
+    double NextSurfaceDebugLogTime = 0.0;
+
+    struct FCompactSurfaceHistoryBoneState
+    {
+        FExternalSurfaceDebugSample Sample;
+        FVector MeshNormal = FVector::ZeroVector;
+        FVector MeshForward = FVector::ZeroVector;
+        bool bHasMeshPose = false;
+        bool bHasFrameError = false;
+        double Time = 0.0;
+    };
+
+    TMap<int32, FCompactSurfaceHistoryBoneState> CompactSurfaceHistoryBones;
+    FTransform LastHistoryCapsuleTransform = FTransform::Identity;
+    FVector LastHistoryHeadPosition = FVector::ZeroVector;
+    FVector LastHistoryHeadNormal = FVector::UpVector;
+    FVector LastHistoryHeadForward = FVector::ForwardVector;
+    bool bHasHistoryCapsule = false;
+    bool bWasHistorySurfaceActive = false;
+    bool bWasHistoryMixedPath = false;
+    bool bHasHistorySession = false;
+    uint32 SurfaceHistoryMeshId = 0;
+    FName LastSurfaceHistoryFilter = NAME_None;
+    int32 LastSurfaceHistoryStride = 1;
+    double SurfaceHistoryStartTime = 0.0;
+    double LastHistoryCapsuleTime = 0.0;
+
+    void ResetCompactSurfaceHistory();
+    void FlushCompactSurfaceHistory(const USkeletalMeshComponent* mesh, const AActor* owner);
+
+    bool IsSurfaceBoneDebugEnabled() const;
+    void FlushSurfaceBoneDebug(const USkeletalMeshComponent* mesh, const AActor* owner);
+
     TArray<FKMSpineFollowChainRuntime> RuntimeChains;
     float PendingDeltaTime = 0.0f;
     double ExternalWavePhase = 0.0;
 
     // Game-thread snapshot of the mover's world path. Oldest to newest.
     TArray<FKMSpineFollowPathPoint> ExternalHistory;
+    // Arc-length prefix and normal integral, oldest to newest. Built once
+    // for the game-thread snapshot, queried without UObject access in evaluation.
+    TArray<double> ExternalArcLengths;
+    TArray<FVector> ExternalNormalIntegrals;
     FVector ExternalHeadDirection = FVector::ForwardVector;
+    FVector PreviousExternalHeadPosition = FVector::ZeroVector;
+    bool bHasExternalHeadPosition = false;
+    // Snapshot on the game thread; stay in surface-aware evaluation while
+    // any part of the recorded trail still belongs to a wall or ceiling.
+    bool bIsExternalSurfacePath = false;
+    bool bIsExternalSurfaceHeadActive = false;
+
+    void BuildExternalSurfaceNormalIntegral();
+    FVector EvaluateExternalNormalIntegral(double distance) const;
+    FVector GetBlendedExternalSurfaceNormal(double distanceFromHead, const FVector& fallback) const;
+    FVector ResolveSurfaceRotationUp(const FVector& forward, const FVector& normal,
+        const FVector& stableUp, const FVector& adjacentNormal) const;
+    FQuat LimitExternalHeadRotation(FKMSpineFollowChainRuntime& runtime, const FQuat& desiredWorld,
+        const FVector& positionWorld, float deltaTime, bool bIsSurfaceRotation) const;
+    FVector LimitExternalJointPosition(const FVector& parent, const FVector& targetDirection,
+        const FVector& previousPosition, const FVector& up, double length, double maxStep) const;
+    FQuat BlendExternalLinkFrame(FKMSpineFollowLinkRuntime& runtime, const FVector& direction,
+        const FVector& normal, const FVector& adjacentNormal, bool bSurface,
+        double decay, double springStep, FQuat* outTargetFrame = nullptr) const;
 
     void EvaluateExternalChains(
         FComponentSpacePoseContext& output,
         const FTransform& componentTransform,
+        float deltaTime,
         TArray<FBoneTransform>& outBoneTransforms);
 
     bool BuildChain(

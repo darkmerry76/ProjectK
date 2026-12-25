@@ -5,6 +5,18 @@
 #include "BoneControllers/AnimNode_SkeletalControlBase.h"
 #include "KMAnimNode_SegmentLeg.generated.h"
 
+class USkeletalMeshComponent;
+
+// V4.01: immutable game-thread terrain probe consumed by the pose solver.
+// GuideDistance is signed horizontal arc distance from the sampled head.
+struct FKMSegmentSurfaceProbe
+{
+    FVector Guide = FVector::ZeroVector;
+    double GuideDistance = 0.0;
+    double GroundZ = 0.0;
+    bool bHit = false;
+};
+
 // Runtime cache only. Joint 0 is the fixed leg root; the remaining joints are articulated.
 struct FKMSegmentLegRuntime
 {
@@ -144,6 +156,15 @@ struct KMGAME_API FKMSegmentLegSettings
     // Fallback for any resting leg, including an isolated singleton.
     UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.05", ClampMax="1.0", EditCondition="bIsRestHandoffEnabled && bIsRestClusterTimedReleaseEnabled"))
     float RestMaxHoldTime = 0.35f;
+    // V3.35: an additional actual-foot distance budget for participation rest.
+    // OFF preserves the V3.34 encounter/timeout scheduler.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(EditCondition="bIsRestHandoffEnabled && bIsRestClusterTimedReleaseEnabled"))
+    bool bIsRestSlipReleaseEnabled = true;
+    // Accumulated horizontal solved-foot travel, normalized by the hip gap
+    // captured at rest onset. Intentional cluster formation is discounted.
+    // A smaller ratio requests earlier wake, not a hard world-space lock.
+    UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.10", ClampMax="1.50", EditCondition="bIsRestSlipReleaseEnabled && bIsRestHandoffEnabled && bIsRestClusterTimedReleaseEnabled"))
+    float RestSlipDistanceRatio = 0.60f;
     // A local recovery arc from the captured rest pose into the ongoing gait.
     UPROPERTY(EditAnywhere, Category="Walking", meta=(ClampMin="0.04", ClampMax="0.20", EditCondition="bIsRestHandoffEnabled && bIsRestClusterTimedReleaseEnabled"))
     float RestWakeSwingTime = 0.10f;
@@ -338,6 +359,35 @@ struct KMGAME_API FKMAnimNode_SegmentLeg : public FAnimNode_SkeletalControlBase
     UPROPERTY(EditAnywhere, Category="Skeleton", meta=(EditCondition="EnableDetailTuning", EditConditionHides))
     FVector ReferenceUp = FVector::UpVector;
 
+    // V4.01: opt-in body path above an obstacle. The movement component
+    // still owns actor motion/collision. Wall and ceiling contacts are later.
+    UPROPERTY(EditAnywhere, Category="Surface Traversal", meta=(PinHiddenByDefault))
+    bool bIsSurfaceTraversalEnabled = false;
+    // First milestone: inspect the spine without the procedural leg solver.
+    UPROPERTY(EditAnywhere, Category="Surface Traversal", meta=(EditCondition="bIsSurfaceTraversalEnabled"))
+    bool bIsSurfaceBodyOnly = true;
+    UPROPERTY(EditAnywhere, Category="Surface Traversal", meta=(ClampMin="5", ClampMax="100", EditCondition="bIsSurfaceTraversalEnabled"))
+    float SurfaceProbeSpacing = 25.f;
+    UPROPERTY(EditAnywhere, Category="Surface Traversal", meta=(ClampMin="50", ClampMax="2000", EditCondition="bIsSurfaceTraversalEnabled"))
+    float SurfaceLookAhead = 450.f;
+    UPROPERTY(EditAnywhere, Category="Surface Traversal", meta=(ClampMin="50", ClampMax="3000", EditCondition="bIsSurfaceTraversalEnabled"))
+    float SurfaceProbeUp = 600.f;
+    UPROPERTY(EditAnywhere, Category="Surface Traversal", meta=(ClampMin="50", ClampMax="3000", EditCondition="bIsSurfaceTraversalEnabled"))
+    float SurfaceProbeDown = 600.f;
+    // Offset the raised portion before/after the detected ledge.
+    UPROPERTY(EditAnywhere, Category="Surface Traversal", meta=(ClampMin="0", ClampMax="300", EditCondition="bIsSurfaceTraversalEnabled"))
+    float SurfaceEdgeMargin = 35.f;
+    // This is an overhead ramp for V4.01, not yet vertical face adhesion.
+    UPROPERTY(EditAnywhere, Category="Surface Traversal", meta=(ClampMin="15", ClampMax="75", EditCondition="bIsSurfaceTraversalEnabled"))
+    float SurfaceRampAngle = 55.f;
+    // 0 uses the existing average leg-supported body clearance.
+    UPROPERTY(EditAnywhere, Category="Surface Traversal", meta=(ClampMin="0", ClampMax="1000", EditCondition="bIsSurfaceTraversalEnabled"))
+    float SurfaceBodyClearanceOverride = 0.f;
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Surface Traversal", meta=(ClampMin="5", ClampMax="60", EditCondition="bIsSurfaceTraversalEnabled"))
+    float SurfaceProbeFrequency = 30.f;
+    UPROPERTY(EditAnywhere, AdvancedDisplay, Category="Surface Traversal", meta=(ClampMin="10", ClampMax="300", EditCondition="bIsSurfaceTraversalEnabled"))
+    float SurfaceMaxProfileError = 80.f;
+
     UPROPERTY(EditAnywhere, Category="Debug", meta=(PinHiddenByDefault))
     bool DrawDebug = false;
     // Diagnostic: bypass body adaptation, FK and IK. Only root scale is emitted.
@@ -407,6 +457,19 @@ private:
     TArray<uint8> FootHeightValid;
     double TerrainDt = 0.0;
     double TraceElapsed = 1.0;
+    // Evaluation publishes input guide positions in component space.
+    // Only PreUpdate traces; no world access in the worker-thread solver.
+    TArray<FVector> SurfaceGuideCS;
+    TArray<FKMSegmentSurfaceProbe> SurfaceProbes;
+    TArray<FVector> SurfaceDebugPath;
+    double SurfaceTraceElapsed = 1.0;
+    bool bIsSurfacePathApplied = false;
+    bool bWasSurfaceBodyOnly = false;
+    double DebugSurfaceLinkError = 0.0;
+    double DebugSurfaceHeadLift = 0.0;
+    int32 DebugSurfaceHits = 0;
+    void ResetSurfaceTraversal();
+    void UpdateSurfaceProfile(const USkeletalMeshComponent* mesh, double deltaTime);
     struct FFootPlantState
     {
         bool bValid = false; // swing trajectory initialized
@@ -461,6 +524,73 @@ private:
         FVector ParticipationStartBodyLocal = FVector::ZeroVector;
         // Reversible pose offset; never modify the original captured stance.
         FVector RestClusterOffsetBodyLocal = FVector::ZeroVector;
+        // V3.35: only consecutive solved samples from the same rest episode.
+        bool bHasRestSlipSample = false;
+        double RestSlipDistanceWorld = 0.0;
+        double RestSlipReferenceGapWorld = 0.0;
+        FVector RestSlipPreviousFootWorld = FVector::ZeroVector;
+        FVector RestSlipPreviousClusterOffsetBodyLocal = FVector::ZeroVector;
+        void ResetRestSlip()
+        {
+            bHasRestSlipSample = false;
+            RestSlipDistanceWorld = 0.0;
+            RestSlipReferenceGapWorld = 0.0;
+            RestSlipPreviousFootWorld = FVector::ZeroVector;
+            RestSlipPreviousClusterOffsetBodyLocal = FVector::ZeroVector;
+        }
+        void UpdateRestSlipSample(const FVector& actualFootWorld,
+            const FVector& clusterDeltaWorld, bool bCanSample, double maxSampleDistance)
+        {
+            if (bCanSample == false || ParticipationHipGapWorld <= UE_SMALL_NUMBER)
+            {
+                // Missing support/solve breaks sample continuity, not the
+                // already measured distance during this rest episode.
+                bHasRestSlipSample = false;
+                return;
+            }
+            if (RestSlipReferenceGapWorld <= UE_SMALL_NUMBER)
+            {
+                // Fixed per episode: a compressed inner turn must not
+                // suddenly shrink an existing distance budget.
+                RestSlipReferenceGapWorld = ParticipationHipGapWorld;
+            }
+            if (bHasRestSlipSample == true)
+            {
+                FVector delta = actualFootWorld - RestSlipPreviousFootWorld;
+                delta.Z = 0.0;
+                const double rawDistance = delta.Size();
+                if (rawDistance > maxSampleDistance)
+                {
+                    // A discontinuity is not a continuous sliding contact.
+                    RestSlipDistanceWorld = 0.0;
+                    RestSlipReferenceGapWorld = ParticipationHipGapWorld;
+                }
+                else
+                {
+                    FVector clusterDelta = clusterDeltaWorld;
+                    clusterDelta.Z = 0.0;
+                    const double clusterDistance = clusterDelta.Size();
+                    if (clusterDistance > UE_SMALL_NUMBER)
+                    {
+                        // Discount only the measured component in the
+                        // intended clustering direction, never more than
+                        // the authored offset change. Segment transport
+                        // and all other actual XY motion still count.
+                        const FVector direction = clusterDelta / clusterDistance;
+                        delta -= direction * FMath::Clamp(FVector::DotProduct(delta, direction), 0.0, clusterDistance);
+                    }
+                    RestSlipDistanceWorld += delta.Size();
+                }
+            }
+            RestSlipPreviousFootWorld = actualFootWorld;
+            RestSlipPreviousClusterOffsetBodyLocal = RestClusterOffsetBodyLocal;
+            bHasRestSlipSample = true;
+        }
+        double GetRestSlipRatio() const
+        {
+            return RestSlipReferenceGapWorld > UE_SMALL_NUMBER
+                ? RestSlipDistanceWorld / RestSlipReferenceGapWorld : 0.0;
+        }
         // A release episode survives changes in neighboring pose membership.
         // Unscheduled legs have ID 0. Never restart its timer every frame.
         uint64 RestClusterReleaseGroupId = 0;
@@ -549,6 +679,8 @@ private:
     int32 DebugRestEncounterWakes = 0;
     int32 DebugRestTimeoutWakes = 0;
     int32 DebugRestHandoffDeferred = 0;
+    int32 DebugRestSlipWakes = 0;
+    double DebugRestSlipMaxRatio = 0.0;
     void UpdateLegParticipation();
     bool IsDynamicParticipationEnabled() const;
     bool IsRestClusterTimedReleaseEnabled() const;

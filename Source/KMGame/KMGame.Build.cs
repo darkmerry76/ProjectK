@@ -36,7 +36,8 @@ public class KMGame : ModuleRules
 			"MediaAssets",
 			"GeometryCollectionEngine",
 			"FieldSystemEngine",
-			"Mover"
+			"Mover",
+			"NavigationSystem"
 		});
 
 		if (Target.bBuildEditor == true)

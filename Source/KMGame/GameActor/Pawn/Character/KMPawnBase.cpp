@@ -1,6 +1,7 @@
 #include "KMPawnBase.h"
 #include "Component/EMMoverCurveWarpingFallingMode.h"
 #include "Component/KMAttachedBlendingComponent.h"
+#include "Component/KMCreatureMoverComponent.h"
 #include "Component/KMCurveWarpingComponent.h"
 #include "Component/KMMartialArtsComponent.h"
 #include "Component/KMMoveShapeComponent.h"
@@ -285,17 +286,27 @@ FVector AKMPawnBase::ConsumeInputVector()
 	return finalInputDirection;
 }
 
-void AKMPawnBase::ProduceInput_Implementation(int32 simTimeMs, FMoverInputCmdContext& inputCmdResult)
+void AKMPawnBase::ProduceInput_Implementation(
+	int32 simTimeMs,
+	FMoverInputCmdContext& inputCmdResult)
 {
 	FVector inputDirection = ConsumeInputVector();
-	
-	UMoverDataModelBlueprintLibrary::SetDirectionalInput(DefaultInputs, inputDirection);
+
+	if (const UKMSegmentMoverComponent* creatureMover =
+		FindComponentByClass<UKMSegmentMoverComponent>())
+	{
+		inputDirection = creatureMover->ConsumeInputVector();
+	}
+
+	UMoverDataModelBlueprintLibrary::SetDirectionalInput(
+		DefaultInputs,
+		inputDirection);
 
 	DefaultInputs.OrientationIntent = GetActorForwardVector();
 
 	FMoverDataCollection inputDataCollection;
 	inputDataCollection.AddDataByCopy(&DefaultInputs);
-	
+
 	inputCmdResult.InputCollection = inputDataCollection;
 }
 
