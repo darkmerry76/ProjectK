@@ -89,9 +89,7 @@ void UKMAnimGraphNode_SpineFollow::ValidateAnimNodeDuringCompilation(
             continue;
         }
 
-        const FName sourceName = !chain.PathSourceBone.BoneName.IsNone()
-            ? chain.PathSourceBone.BoneName
-            : Node.PathSourceBone.BoneName;
+        const FName sourceName = chain.StartBone.BoneName;
         const int32 sourceIndex = sourceName.IsNone()
             ? startIndex
             : referenceSkeleton.FindBoneIndex(sourceName);

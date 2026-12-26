@@ -47,7 +47,8 @@ enum class EKMSegmentAutoMode : uint8
     None,
     PlayerChase,
     Wander,
-    AutoTest
+    AutoTest,
+    WanderAndChase
 };
 
 UCLASS(ClassGroup = (Movement), meta = (BlueprintSpawnableComponent))
@@ -82,6 +83,12 @@ public:
     UPROPERTY(EditAnywhere, Category = "Segment|Chase", meta = (ClampMin = "0.0"))
     float ResumeDistance = 250.0f;
 
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Segment|Wander And Chase")
+    FVector2D WanderDurationRange = FVector2D(5.0, 12.0);
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Segment|Wander And Chase", meta = (ClampMin = "0.1"))
+    float MaxChaseDuration = 10.0f;
+
     UPROPERTY(EditAnywhere, Category = "Segment|Debug", meta = (DisplayName = "Draw Debug"))
     bool DrawPathDebug = false;
 
@@ -103,7 +110,7 @@ public:
     UFUNCTION(BlueprintPure, Category = "Segment|Head Path")
     FVector GetHeadWorldDirection() const
     {
-        return HasHeadPath() == true ? SurfaceVisualFrame.GetAxisX() : CurrentDirection;
+        return HasHeadPath() ? SurfaceVisualFrame.GetAxisX() : CurrentDirection;
     }
 
     UFUNCTION(BlueprintPure, Category = "Segment|Head Path")
@@ -115,7 +122,7 @@ public:
     UFUNCTION(BlueprintPure, Category = "Segment|Head Path")
     bool HasHeadPath() const
     {
-        return HeadPathHistory.IsEmpty() == false;
+        return !HeadPathHistory.IsEmpty();
     }
 
     UFUNCTION(BlueprintCallable, Category = "Segment|Head Path")
@@ -141,6 +148,12 @@ public:
 
     UFUNCTION(BlueprintCallable, Category = "Segment|Player Chase")
     void StopPlayerChase() { StopSegmentMovement(); }
+
+    UFUNCTION(BlueprintCallable, Category = "Segment|Wander And Chase")
+    void StartWanderAndChase();
+
+    UFUNCTION(BlueprintCallable, Category = "Segment|Wander And Chase")
+    void StopWanderAndChase() { StopSegmentMovement(); }
 
     UFUNCTION(BlueprintCallable, Category = "Segment|Movement")
     void MoveToLocation(const FVector& targetLocation);
@@ -209,6 +222,8 @@ private:
     FVector CachedInput = FVector::ZeroVector;
 
     EKMSegmentAutoMode TrackingMode = EKMSegmentAutoMode::None;
+    bool bIsWanderAndChaseActive = false;
+    double WanderAndChaseTimeRemaining = 0.0;
     bool bIsChaseIdle = false;
     bool bHasGroundedTarget = false;
     double GroundedTargetZ = 0.0;
@@ -294,6 +309,9 @@ private:
     bool HasClearTargetSight(const FVector& a, const FVector& b) const;
     void PauseMovement();
     void UpdatePlayerChase();
+    double GetRandomWanderDuration() const;
+    void EnterWanderAndChasePhase(bool bChase);
+    void UpdateWanderAndChase(float deltaTime);
     void UpdateWander(const FVector& root, const FVector& normal, bool bSurface);
     FVector SelectWanderDirection(const UKMSegmentSurfaceMovementMode& mode, const FVector& root,
         const FVector& normal, const FVector& forward, bool bSurface, bool bStalled);

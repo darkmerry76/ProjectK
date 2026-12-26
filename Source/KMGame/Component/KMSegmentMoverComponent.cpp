@@ -395,7 +395,7 @@ void UKMSegmentMoverComponent::BeginPlay()
 {
     Super::BeginPlay();
     BindSegmentVisualTick();
-    if (PostMovementTick.IsTickFunctionRegistered() == false)
+    if (!PostMovementTick.IsTickFunctionRegistered())
     {
         bHasAttemptedVisualTickBinding = false;
     }
@@ -411,6 +411,10 @@ void UKMSegmentMoverComponent::BeginPlay()
 
     case EKMSegmentAutoMode::AutoTest:
         StartAutoTest();
+        break;
+
+    case EKMSegmentAutoMode::WanderAndChase:
+        StartWanderAndChase();
         break;
 
     case EKMSegmentAutoMode::None:
@@ -446,9 +450,83 @@ void UKMSegmentMoverComponent::StartPlayerChase()
     TrackingMode = EKMSegmentAutoMode::PlayerChase;
 }
 
+void UKMSegmentMoverComponent::StartWanderAndChase()
+{
+    EnterWanderAndChasePhase(false);
+}
+
+double UKMSegmentMoverComponent::GetRandomWanderDuration() const
+{
+    const double minTime = FMath::Max(0.1, FMath::Min(WanderDurationRange.X, WanderDurationRange.Y));
+    const double maxTime = FMath::Max(minTime, FMath::Max(WanderDurationRange.X, WanderDurationRange.Y));
+    return FMath::FRandRange(static_cast<float>(minTime), static_cast<float>(maxTime));
+}
+
+void UKMSegmentMoverComponent::EnterWanderAndChasePhase(bool bChase)
+{
+    if (bChase)
+    {
+        StartPlayerChase();
+        WanderAndChaseTimeRemaining = FMath::Max(0.1f, MaxChaseDuration);
+    }
+    else
+    {
+        StartWander();
+        WanderAndChaseTimeRemaining = GetRandomWanderDuration();
+    }
+    bIsWanderAndChaseActive = true;
+}
+
+void UKMSegmentMoverComponent::UpdateWanderAndChase(float deltaTime)
+{
+    if (!bIsWanderAndChaseActive)
+    {
+        return;
+    }
+
+    WanderAndChaseTimeRemaining -= FMath::Max(0.0f, deltaTime);
+    if (WanderAndChaseTimeRemaining > 0.0)
+    {
+        return;
+    }
+
+    if (TrackingMode == EKMSegmentAutoMode::PlayerChase)
+    {
+        EnterWanderAndChasePhase(false);
+        return;
+    }
+
+    if (IsFalling())
+    {
+        return;
+    }
+
+    const APawn* player = UGameplayStatics::GetPlayerPawn(this, 0);
+    if (!IsValid(player) || player == GetOwner())
+    {
+        WanderAndChaseTimeRemaining = GetRandomWanderDuration();
+        return;
+    }
+
+    const FVector target = player->GetActorLocation();
+    const FVector reference = GetTargetReference();
+    const double stopDistance = FMath::Max(0.0, static_cast<double>(StopDistance));
+    if (FVector::Dist2D(reference, target) <= stopDistance && FMath::Abs(reference.Z - target.Z) <= GetTargetHeightTolerance())
+    {
+        WanderAndChaseTimeRemaining = GetRandomWanderDuration();
+        return;
+    }
+
+    EnterWanderAndChasePhase(true);
+}
+
 void UKMSegmentMoverComponent::MoveToLocation(const FVector& targetLocation)
 {
-    if (InputMode != EInputMode::Location || TrackingMode == EKMSegmentAutoMode::PlayerChase)
+    if (bIsWanderAndChaseActive)
+    {
+        StopSegmentMovement();
+    }
+    else if (InputMode != EInputMode::Location || TrackingMode == EKMSegmentAutoMode::PlayerChase)
     {
         ClearRoute();
     }
@@ -474,6 +552,8 @@ void UKMSegmentMoverComponent::PauseMovement()
 void UKMSegmentMoverComponent::StopSegmentMovement()
 {
     TrackingMode = EKMSegmentAutoMode::None;
+    bIsWanderAndChaseActive = false;
+    WanderAndChaseTimeRemaining = 0.0;
     bIsChaseIdle = false;
     bHasGroundedTarget = false;
     WanderRejectedDirections.Reset();
@@ -654,10 +734,17 @@ bool UKMSegmentMoverComponent::HasClearTargetSight(const FVector& a, const FVect
 void UKMSegmentMoverComponent::UpdatePlayerChase()
 {
     APawn* player = UGameplayStatics::GetPlayerPawn(this, 0);
-    if (IsValid(player) == false || player == GetOwner())
+    if (!IsValid(player) || player == GetOwner())
     {
-        PauseMovement();
-        bHasGroundedTarget = false;
+        if (bIsWanderAndChaseActive)
+        {
+            EnterWanderAndChasePhase(false);
+        }
+        else
+        {
+            PauseMovement();
+            bHasGroundedTarget = false;
+        }
         return;
     }
     if (ChasePawn.Get() != player)
@@ -1400,6 +1487,7 @@ void UKMSegmentMoverComponent::TickComponent(float deltaTime, ELevelTick tickTyp
     {
         InitializeHeadPath();
     }
+    UpdateWanderAndChase(deltaTime);
     if (TrackingMode == EKMSegmentAutoMode::PlayerChase)
     {
         UpdatePlayerChase();
@@ -1490,10 +1578,18 @@ void UKMSegmentMoverComponent::TickComponent(float deltaTime, ELevelTick tickTyp
         UpdateWander(root, normal, bSurface);
     }
 
-    if (InputMode == EInputMode::Location && HasArrived() == true)
+    if (InputMode == EInputMode::Location && HasArrived())
     {
-        bIsChaseIdle = TrackingMode == EKMSegmentAutoMode::PlayerChase;
-        PauseMovement();
+        if (bIsWanderAndChaseActive && TrackingMode == EKMSegmentAutoMode::PlayerChase)
+        {
+            EnterWanderAndChasePhase(false);
+            UpdateWander(root, normal, bSurface);
+        }
+        else
+        {
+            bIsChaseIdle = TrackingMode == EKMSegmentAutoMode::PlayerChase;
+            PauseMovement();
+        }
     }
     UpdateRoute(deltaTime);
     UpdateMovement(deltaTime);
